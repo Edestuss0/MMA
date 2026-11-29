@@ -16,11 +16,108 @@ pub struct Request {
 }
 
 impl Request {
-    pub fn get_option(&self, key: &[u8]) -> Option<Bytes> {
-        self.options
-            .iter()
-            .find(|x| x.0 == key)
-            .map(|v| v.1.clone())
+    pub fn payload_str(&self) -> Option<&str> {
+        std::str::from_utf8(&self.payload).ok()
+    }
+
+    pub fn get_option_raw(&self, key: &str) -> Option<Bytes> {
+        find_option(&self.options, key.as_bytes()).cloned()
+    }
+
+    pub fn get_option_str(&self, key: &str) -> Option<&str> {
+        find_option(&self.options, key.as_bytes()).and_then(|value| std::str::from_utf8(value).ok())
+    }
+
+    pub fn get_option_bool(&self, key: &str) -> Option<bool> {
+        match find_option(&self.options, key.as_bytes())?.as_ref() {
+            [0] => Some(false),
+            [1] => Some(true),
+            _ => None,
+        }
+    }
+
+    pub fn get_option_i32(&self, key: &str) -> Option<i32> {
+        Some(i32::from_be_bytes(decode_option::<4>(
+            &self.options,
+            key.as_bytes(),
+        )?))
+    }
+
+    pub fn get_option_u32(&self, key: &str) -> Option<u32> {
+        Some(u32::from_be_bytes(decode_option::<4>(
+            &self.options,
+            key.as_bytes(),
+        )?))
+    }
+
+    pub fn get_option_i16(&self, key: &str) -> Option<i16> {
+        Some(i16::from_be_bytes(decode_option::<2>(
+            &self.options,
+            key.as_bytes(),
+        )?))
+    }
+
+    pub fn get_option_u16(&self, key: &str) -> Option<u16> {
+        Some(u16::from_be_bytes(decode_option::<2>(
+            &self.options,
+            key.as_bytes(),
+        )?))
+    }
+
+    pub fn get_option_i8(&self, key: &str) -> Option<i8> {
+        Some(i8::from_be_bytes(decode_option::<1>(
+            &self.options,
+            key.as_bytes(),
+        )?))
+    }
+
+    pub fn get_option_u8(&self, key: &str) -> Option<u8> {
+        Some(u8::from_be_bytes(decode_option::<1>(
+            &self.options,
+            key.as_bytes(),
+        )?))
+    }
+
+    pub fn get_option_i128(&self, key: &str) -> Option<i128> {
+        Some(i128::from_be_bytes(decode_option::<16>(
+            &self.options,
+            key.as_bytes(),
+        )?))
+    }
+
+    pub fn get_option_u128(&self, key: &str) -> Option<u128> {
+        Some(u128::from_be_bytes(decode_option::<16>(
+            &self.options,
+            key.as_bytes(),
+        )?))
+    }
+
+    pub fn get_option_i64(&self, key: &str) -> Option<i64> {
+        Some(i64::from_be_bytes(decode_option::<8>(
+            &self.options,
+            key.as_bytes(),
+        )?))
+    }
+
+    pub fn get_option_u64(&self, key: &str) -> Option<u64> {
+        Some(u64::from_be_bytes(decode_option::<8>(
+            &self.options,
+            key.as_bytes(),
+        )?))
+    }
+
+    pub fn get_option_f32(&self, key: &str) -> Option<f32> {
+        Some(f32::from_be_bytes(decode_option::<4>(
+            &self.options,
+            key.as_bytes(),
+        )?))
+    }
+
+    pub fn get_option_f64(&self, key: &str) -> Option<f64> {
+        Some(f64::from_be_bytes(decode_option::<8>(
+            &self.options,
+            key.as_bytes(),
+        )?))
     }
 }
 
@@ -147,6 +244,182 @@ impl Response {
         self.headers.opcode = status;
     }
 
+    pub fn set_payload(&mut self, payload: Bytes) {
+        self.payload = payload;
+    }
+
+    fn set_option(&mut self, key: &[u8], value: Bytes) {
+        if let Some((_, existing_value)) = self
+            .options
+            .iter_mut()
+            .find(|(existing_key, _)| existing_key.as_ref() == key)
+        {
+            *existing_value = value;
+        } else {
+            self.options.push((Bytes::copy_from_slice(key), value));
+        }
+    }
+
+    pub fn set_option_raw(&mut self, key: &str, value: &[u8]) {
+        self.set_option(key.as_bytes(), Bytes::copy_from_slice(value));
+    }
+
+    pub fn set_option_str(&mut self, key: &str, value: &str) {
+        self.set_option(key.as_bytes(), Bytes::copy_from_slice(value.as_bytes()));
+    }
+
+    pub fn set_option_i32(&mut self, key: &str, value: i32) {
+        self.set_option(key.as_bytes(), Bytes::copy_from_slice(&value.to_be_bytes()));
+    }
+
+    pub fn set_option_u32(&mut self, key: &str, value: u32) {
+        self.set_option(key.as_bytes(), Bytes::copy_from_slice(&value.to_be_bytes()));
+    }
+
+    pub fn set_option_i16(&mut self, key: &str, value: i16) {
+        self.set_option(key.as_bytes(), Bytes::copy_from_slice(&value.to_be_bytes()));
+    }
+
+    pub fn set_option_u16(&mut self, key: &str, value: u16) {
+        self.set_option(key.as_bytes(), Bytes::copy_from_slice(&value.to_be_bytes()));
+    }
+
+    pub fn set_option_i8(&mut self, key: &str, value: i8) {
+        self.set_option(key.as_bytes(), Bytes::copy_from_slice(&value.to_be_bytes()));
+    }
+
+    pub fn set_option_u8(&mut self, key: &str, value: u8) {
+        self.set_option(key.as_bytes(), Bytes::copy_from_slice(&value.to_be_bytes()));
+    }
+
+    pub fn set_option_i64(&mut self, key: &str, value: i64) {
+        self.set_option(key.as_bytes(), Bytes::copy_from_slice(&value.to_be_bytes()));
+    }
+
+    pub fn set_option_u64(&mut self, key: &str, value: u64) {
+        self.set_option(key.as_bytes(), Bytes::copy_from_slice(&value.to_be_bytes()));
+    }
+
+    pub fn set_option_i128(&mut self, key: &str, value: i128) {
+        self.set_option(key.as_bytes(), Bytes::copy_from_slice(&value.to_be_bytes()));
+    }
+
+    pub fn set_option_u128(&mut self, key: &str, value: u128) {
+        self.set_option(key.as_bytes(), Bytes::copy_from_slice(&value.to_be_bytes()));
+    }
+
+    pub fn set_option_f32(&mut self, key: &str, value: f32) {
+        self.set_option(key.as_bytes(), Bytes::copy_from_slice(&value.to_be_bytes()));
+    }
+
+    pub fn set_option_f64(&mut self, key: &str, value: f64) {
+        self.set_option(key.as_bytes(), Bytes::copy_from_slice(&value.to_be_bytes()));
+    }
+
+    pub fn set_option_bool(&mut self, key: &str, value: bool) {
+        self.set_option(key.as_bytes(), Bytes::copy_from_slice(&[u8::from(value)]));
+    }
+
+    pub fn get_option_raw(&self, key: &str) -> Option<Bytes> {
+        find_option(&self.options, key.as_bytes()).cloned()
+    }
+
+    pub fn get_option_str(&self, key: &str) -> Option<&str> {
+        find_option(&self.options, key.as_bytes()).and_then(|value| std::str::from_utf8(value).ok())
+    }
+
+    pub fn get_option_bool(&self, key: &str) -> Option<bool> {
+        match find_option(&self.options, key.as_bytes())?.as_ref() {
+            [0] => Some(false),
+            [1] => Some(true),
+            _ => None,
+        }
+    }
+
+    pub fn get_option_i32(&self, key: &str) -> Option<i32> {
+        Some(i32::from_be_bytes(decode_option::<4>(
+            &self.options,
+            key.as_bytes(),
+        )?))
+    }
+
+    pub fn get_option_u32(&self, key: &str) -> Option<u32> {
+        Some(u32::from_be_bytes(decode_option::<4>(
+            &self.options,
+            key.as_bytes(),
+        )?))
+    }
+
+    pub fn get_option_i16(&self, key: &str) -> Option<i16> {
+        Some(i16::from_be_bytes(decode_option::<2>(
+            &self.options,
+            key.as_bytes(),
+        )?))
+    }
+
+    pub fn get_option_u16(&self, key: &str) -> Option<u16> {
+        Some(u16::from_be_bytes(decode_option::<2>(
+            &self.options,
+            key.as_bytes(),
+        )?))
+    }
+
+    pub fn get_option_i8(&self, key: &str) -> Option<i8> {
+        Some(i8::from_be_bytes(decode_option::<1>(
+            &self.options,
+            key.as_bytes(),
+        )?))
+    }
+
+    pub fn get_option_u8(&self, key: &str) -> Option<u8> {
+        Some(u8::from_be_bytes(decode_option::<1>(
+            &self.options,
+            key.as_bytes(),
+        )?))
+    }
+
+    pub fn get_option_i128(&self, key: &str) -> Option<i128> {
+        Some(i128::from_be_bytes(decode_option::<16>(
+            &self.options,
+            key.as_bytes(),
+        )?))
+    }
+
+    pub fn get_option_u128(&self, key: &str) -> Option<u128> {
+        Some(u128::from_be_bytes(decode_option::<16>(
+            &self.options,
+            key.as_bytes(),
+        )?))
+    }
+
+    pub fn get_option_i64(&self, key: &str) -> Option<i64> {
+        Some(i64::from_be_bytes(decode_option::<8>(
+            &self.options,
+            key.as_bytes(),
+        )?))
+    }
+
+    pub fn get_option_u64(&self, key: &str) -> Option<u64> {
+        Some(u64::from_be_bytes(decode_option::<8>(
+            &self.options,
+            key.as_bytes(),
+        )?))
+    }
+
+    pub fn get_option_f32(&self, key: &str) -> Option<f32> {
+        Some(f32::from_be_bytes(decode_option::<4>(
+            &self.options,
+            key.as_bytes(),
+        )?))
+    }
+
+    pub fn get_option_f64(&self, key: &str) -> Option<f64> {
+        Some(f64::from_be_bytes(decode_option::<8>(
+            &self.options,
+            key.as_bytes(),
+        )?))
+    }
+
     #[must_use]
     pub fn graceful_shutdown_response(req_id: u32) -> Self {
         Self {
@@ -269,4 +542,15 @@ impl SocketStatus {
             _ => Self::Fresh,
         }
     }
+}
+
+fn find_option<'a>(options: &'a [(Bytes, Bytes)], key: &[u8]) -> Option<&'a Bytes> {
+    options
+        .iter()
+        .find(|(existing_key, _)| existing_key.as_ref() == key)
+        .map(|(_, value)| value)
+}
+
+fn decode_option<const N: usize>(options: &[(Bytes, Bytes)], key: &[u8]) -> Option<[u8; N]> {
+    find_option(options, key)?.as_ref().try_into().ok()
 }

@@ -159,10 +159,11 @@ async fn pow(req: Request, mut res: Response) -> Response {
         res.payload = Bytes::from("Invalid payload");
         return res;
     };
-    let pow = match req.get_option(b"pow") {
-        Some(value) => str::from_utf8(&value).unwrap().parse::<u32>().unwrap(),
-        None => 2,
-    };
+    let pow = req
+        .get_option_str("pow")
+        .unwrap_or("2")
+        .parse::<u32>()
+        .unwrap_or(2);
 
     let response = format!("{}^{} = {}", number, pow, (number.pow(pow)));
 

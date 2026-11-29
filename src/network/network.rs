@@ -9,7 +9,7 @@ use crate::network::handling::handle_fresh;
 use crate::network::utils::writer;
 use crate::protocol::framer::Framer;
 use bytes::Bytes;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use std::panic;
 use std::sync::Arc;
 use std::sync::RwLock;

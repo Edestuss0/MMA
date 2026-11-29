@@ -49,12 +49,21 @@ impl Encoder<Response> for Framer {
         let hlen = config.header_length as usize;
         let frame_start = dst.len();
         let estimated_len = hlen
-            + item.payload.len()
-            + item
-                .options
-                .iter()
-                .map(|(k, v)| 4 + k.len() + v.len())
-                .sum::<usize>();
+            .checked_add(item.payload.len())
+            .ok_or(ProtocolError::MessageTooLarge {
+                message: 0,
+                req_id: None,
+            })?
+            .checked_add(
+                item.options
+                    .iter()
+                    .map(|(k, v)| 4 + k.len() + v.len())
+                    .sum::<usize>(),
+            )
+            .ok_or(ProtocolError::MessageTooLarge {
+                message: 0,
+                req_id: None,
+            })?;
         dst.reserve(estimated_len);
         dst.resize(frame_start + hlen, 0);
 
