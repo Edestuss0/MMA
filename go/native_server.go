@@ -107,7 +107,6 @@ func validRoute(route string) bool {
 }
 
 func (s *Server) registerCallbackRoute(route string, id uintptr, isRoute bool) error {
-	routeBytes := []byte(route)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.ptr == nil {
@@ -123,21 +122,21 @@ func (s *Server) registerCallbackRoute(route string, id uintptr, isRoute bool) e
 	if isRoute {
 		status = s.api.serverRegisterRoute(
 			s.ptr,
-			byteSlicePointer(routeBytes),
-			uintptr(len(routeBytes)),
+			stringDataPointer(route),
+			uintptr(len(route)),
 			s.api.routeCallback,
 			id,
 		)
 	} else {
 		status = s.api.serverRegisterChannel(
 			s.ptr,
-			byteSlicePointer(routeBytes),
-			uintptr(len(routeBytes)),
+			stringDataPointer(route),
+			uintptr(len(route)),
 			s.api.channelCallback,
 			id,
 		)
 	}
-	runtime.KeepAlive(routeBytes)
+	runtime.KeepAlive(route)
 	if err := statusError(status); err != nil {
 		releaseCallback(id)
 		return err
@@ -265,7 +264,10 @@ func (s *Server) GetHandle() (*ServerHandle, error) {
 	return handle, nil
 }
 
-// Stop stops the native server but keeps the wrapper allocated until Close.
+// Stop requests native server shutdown but keeps the wrapper allocated until
+// Close. Call Stop from an application-owned goroutine, not from a route or
+// channel handler; callback-context shutdown cannot synchronously join the
+// runtime thread.
 func (s *Server) Stop() error {
 	if s == nil {
 		return nil
@@ -275,7 +277,7 @@ func (s *Server) Stop() error {
 
 	s.mu.Lock()
 	pointer := s.ptr
-	if pointer == nil {
+	if pointer == nil || !s.started {
 		s.mu.Unlock()
 		return nil
 	}
@@ -290,6 +292,8 @@ func (s *Server) Stop() error {
 }
 
 // Close destroys the native server and then releases callback registrations.
+// Do not call Close from a route or channel handler: the native runtime may be
+// waiting for that callback to return before it can finish shutdown.
 func (s *Server) Close() error {
 	if s == nil {
 		return nil

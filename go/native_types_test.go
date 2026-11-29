@@ -21,7 +21,7 @@ func TestNativeABILayouts64Bit(t *testing.T) {
 		{"MMA_FramerConfig", unsafe.Sizeof(nativeFramerConfig{}), 16},
 		{"MMA_TLSConfig", unsafe.Sizeof(nativeTLSConfig{}), 24},
 		{"MMA_RequestInfo", unsafe.Sizeof(nativeRequestInfo{}), 40},
-		{"MMA_ServerConfig", unsafe.Sizeof(nativeServerConfig{}), 72},
+		{"MMA_ServerConfig", unsafe.Sizeof(nativeServerConfig{}), 88},
 	}
 
 	for _, test := range tests {
@@ -36,8 +36,8 @@ func TestNativeABILayoutOffsets64Bit(t *testing.T) {
 		t.Skip("native release artifacts currently target 64-bit platforms")
 	}
 
-	if got := unsafe.Offsetof(nativeServerConfig{}.tlsConfig); got != 64 {
-		t.Errorf("MMA_ServerConfig.tls_config offset = %d, want 64", got)
+	if got := unsafe.Offsetof(nativeServerConfig{}.tlsConfig); got != 80 {
+		t.Errorf("MMA_ServerConfig.tls_config offset = %d, want 80", got)
 	}
 	if got := unsafe.Offsetof(nativeRequestInfo{}.requestID); got != 20 {
 		t.Errorf("MMA_RequestInfo.request_id offset = %d, want 20", got)

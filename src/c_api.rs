@@ -10,6 +10,7 @@ use crate::core::server::Server;
 
 use bytes::Bytes;
 
+use std::cell::Cell;
 use std::ffi::{CStr, c_char, c_void};
 
 use std::net::{IpAddr, SocketAddr};
@@ -27,6 +28,35 @@ use std::time::Duration;
 
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
+
+// C callbacks execute on Tokio runtime worker threads, not necessarily on
+// the OS thread that owns the runtime's JoinHandle. Track callback context
+// explicitly so a callback can request shutdown without attempting to join
+// the runtime that is currently executing it.
+thread_local! {
+    static IN_MMA_NATIVE_CALLBACK: Cell<bool> = const { Cell::new(false) };
+}
+
+struct NativeCallbackScope {
+    previous: bool,
+}
+
+impl NativeCallbackScope {
+    fn enter() -> Self {
+        let previous = IN_MMA_NATIVE_CALLBACK.with(|active| active.replace(true));
+        Self { previous }
+    }
+}
+
+impl Drop for NativeCallbackScope {
+    fn drop(&mut self) {
+        IN_MMA_NATIVE_CALLBACK.with(|active| active.set(self.previous));
+    }
+}
+
+fn in_native_callback() -> bool {
+    IN_MMA_NATIVE_CALLBACK.with(Cell::get)
+}
 
 // ============================================================
 // Status codes
@@ -197,7 +227,7 @@ impl Drop for CancellationGuard {
 }
 
 /*
- * The C pointer is the data pointer of Arc<AsyncRequestState>.
+ * The C pointer is the data pointer of Arc<RequestState>.
  *
  * C must only use pointers obtained from an active callback,
  * or pointers for which it owns a retained Arc reference.
@@ -438,7 +468,10 @@ async fn invoke_route(
      * The callback must return quickly.
      * It must schedule I/O/CPU work elsewhere.
      */
-    callback(request_handle, user_data as *mut c_void);
+    {
+        let _callback_scope = NativeCallbackScope::enter();
+        callback(request_handle, user_data as *mut c_void);
+    }
 
     /*
      * Tokio waits asynchronously here.
@@ -481,7 +514,10 @@ fn invoke_async_channel(
      * The callback should enqueue work and return.
      * If it needs request data later, it must retain the handle.
      */
-    callback(request_handle, conn_id, user_data as *mut c_void);
+    {
+        let _callback_scope = NativeCallbackScope::enter();
+        callback(request_handle, conn_id, user_data as *mut c_void);
+    }
 }
 
 // ============================================================
@@ -872,6 +908,10 @@ pub unsafe extern "C" fn mma_server_start(server: *mut MMA_Server) -> i32 {
     let stop = server.stop.clone();
 
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(SocketAddr, ServerHandle), String>>(1);
+    // Do not let the runtime accept requests until the caller has published
+    // the JoinHandle and server state. Otherwise a very fast client could
+    // invoke a callback while mma_server_start() still appears unstarted.
+    let (run_tx, run_rx) = mpsc::sync_channel::<()>(0);
 
     /*
      * One dedicated OS thread owns the Tokio runtime.
@@ -934,6 +974,12 @@ pub unsafe extern "C" fn mma_server_start(server: *mut MMA_Server) -> i32 {
                     return;
                 }
 
+                // The caller first stores the thread/handle and marks the
+                // server started, then releases this gate.
+                if run_rx.recv().is_err() {
+                    return;
+                }
+
                 if let Err(error) = running_server.run_until(router, stop.cancelled()).await {
                     eprintln!("MMA server stopped after an error: {error}");
                 }
@@ -951,11 +997,18 @@ pub unsafe extern "C" fn mma_server_start(server: *mut MMA_Server) -> i32 {
     match ready_rx.recv() {
         Ok(Ok((local_addr, handle))) => {
             server.bound_port = local_addr.port();
-
             server.handle = Some(handle);
             server.thread = Some(thread);
-
             server.started = true;
+
+            if run_tx.send(()).is_err() {
+                server.started = false;
+                server.handle = None;
+                if let Some(thread) = server.thread.take() {
+                    let _ = thread.join();
+                }
+                return MMA_SERVER_ERROR;
+            }
 
             MMA_OK
         }
@@ -1157,6 +1210,12 @@ pub unsafe extern "C" fn mma_request_complete(
 
     if !state.expects_response {
         return MMA_INVALID_ARGUMENT;
+    }
+
+    let expected_req_id = state.request.headers.req_id;
+    let actual_req_id = unsafe { (*response).inner.headers.req_id };
+    if actual_req_id != expected_req_id {
+        return MMA_INVALID_ARGUMENT; // response ownership remains with caller
     }
 
     /*
@@ -1454,28 +1513,55 @@ pub unsafe extern "C" fn mma_server_stop(server: *mut MMA_Server) -> i32 {
 
     let server = unsafe { &mut *server };
 
-    server.stop.cancel();
-
-    let Some(thread) = server.thread.take() else {
+    // Stop-before-start is intentionally a no-op. Cancelling the token here
+    // would make a later successful start return immediately from run_until().
+    let Some(thread_ref) = server.thread.as_ref() else {
         return MMA_OK;
     };
 
-    if thread.join().is_err() {
-        return MMA_SERVER_ERROR;
+    // A synchronous join from a callback running on the runtime thread would
+    // self-deadlock. In this case request shutdown and let an external caller
+    // perform the eventual join (or destroy the server) after the callback
+    // returns.
+    let called_from_runtime_thread = thread_ref.thread().id() == thread::current().id();
+    if in_native_callback() || called_from_runtime_thread {
+        server.stop.cancel();
+        return MMA_OK;
     }
 
+    server.stop.cancel();
+    let Some(thread) = server.thread.take() else {
+        return MMA_OK;
+    };
+    let join_result = thread.join();
     server.handle = None;
+
+    if join_result.is_err() {
+        return MMA_SERVER_ERROR;
+    }
 
     MMA_OK
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mma_server_destroy(server: *mut MMA_Server) {
-    if !server.is_null() {
-        let _ = unsafe { mma_server_stop(server) };
+    if server.is_null() {
+        return;
+    }
 
-        unsafe {
-            drop(Box::from_raw(server));
-        }
+    // Destroying the server from a callback cannot synchronously join the
+    // runtime, and freeing MMA_Server here would prevent a later external
+    // caller from joining it. Treat this as a shutdown request and leave the
+    // object allocated; the caller must destroy it later from outside a
+    // native callback.
+    if in_native_callback() {
+        unsafe { (*server).stop.cancel() };
+        eprintln!("MMA: mma_server_destroy must be called outside native callbacks");
+        return;
+    }
+
+    let _ = unsafe { mma_server_stop(server) };
+    unsafe {
+        drop(Box::from_raw(server));
     }
 }

@@ -155,6 +155,15 @@ func byteSlicePointer(data []byte) unsafe.Pointer {
 	return unsafe.Pointer(&data[0])
 }
 
+// stringDataPointer returns a read-only pointer valid while value remains
+// live. Callers must KeepAlive(value) until the native function has returned.
+func stringDataPointer(value string) unsafe.Pointer {
+	if len(value) == 0 {
+		return nil
+	}
+	return unsafe.Pointer(unsafe.StringData(value))
+}
+
 func cString(pointer unsafe.Pointer) string {
 	if pointer == nil {
 		return ""
@@ -162,7 +171,10 @@ func cString(pointer unsafe.Pointer) string {
 	const maxCStringLength = 1 << 20
 	for length := 0; length < maxCStringLength; length++ {
 		if *(*byte)(unsafe.Add(pointer, length)) == 0 {
-			return string(unsafe.Slice((*byte)(pointer), length))
+			// mma_server_config_default returns a pointer to a static native
+			// string. The native library is intentionally kept loaded for the
+			// process lifetime, so this immutable view remains valid.
+			return unsafe.String((*byte)(pointer), length)
 		}
 	}
 	return ""

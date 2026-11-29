@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::RwLock};
+use std::{collections::{HashMap, hash_map::Entry}, sync::RwLock};
 
 use tokio::sync::mpsc;
 
@@ -18,8 +18,13 @@ impl ChannelHub {
             .channels
             .write()
             .map_err(|_| String::from("Cannot get access to list of channels"))?;
-        guard.insert(id, sender);
-        Ok(())
+        match guard.entry(id) {
+            Entry::Vacant(slot) => {
+                slot.insert(sender);
+                Ok(())
+            }
+            Entry::Occupied(_) => Err(format!("Channel id {id} is already registered")),
+        }
     }
 
     pub fn disconnect(&self, id: u32) -> Result<(), String> {

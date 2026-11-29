@@ -69,7 +69,12 @@ func locateNativeLibrary() (string, error) {
 	libraryPath := filepath.Join(cacheDir, nativeLibraryName())
 
 	if os.Getenv("MMA_NATIVE_REFRESH") != "1" && requireRegularFile(libraryPath) == nil {
-		return libraryPath, nil
+		// Versioned release tags are immutable. The moving "latest" channel is
+		// refreshed periodically so a process using latest does not keep an
+		// outdated native library forever.
+		if version != "latest" || nativeCacheIsFresh(libraryPath, 6*time.Hour) {
+			return libraryPath, nil
+		}
 	}
 	if err := downloadNativeRelease(version, cacheDir, libraryPath); err != nil {
 		return "", err
@@ -84,13 +89,24 @@ func nativeReleaseVersion() string {
 	info, ok := debug.ReadBuildInfo()
 	if ok {
 		for _, dependency := range info.Deps {
-			if dependency.Path == "github.com/Edestuss0/MMA-Network-protocol" &&
+			if dependency.Path == "github.com/Edestuss0/MMA" &&
 				dependency.Version != "" && dependency.Version != "(devel)" && dependency.Replace == nil {
 				return dependency.Version
 			}
 		}
 	}
 	return "latest"
+}
+
+func nativeCacheIsFresh(path string, maxAge time.Duration) bool {
+	if maxAge <= 0 {
+		return false
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		return false
+	}
+	return time.Since(info.ModTime()) < maxAge
 }
 
 func safeCacheComponent(value string) string {

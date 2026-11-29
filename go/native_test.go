@@ -72,3 +72,34 @@ func TestCreateServerAndRegisterCallbacks(t *testing.T) {
 		t.Fatalf("RegisterOnChannelDisconnectHandler: %v", err)
 	}
 }
+
+func TestStopBeforeStartDoesNotPreventStart(t *testing.T) {
+	config, err := DefaultServerConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.BindIP = "127.0.0.1"
+	config.Port = 0 // Let the OS choose a free ephemeral port.
+
+	server, err := NewServer(config)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() {
+		if err := server.Close(); err != nil {
+			t.Errorf("Server.Close: %v", err)
+		}
+	}()
+
+	// Exercise the native C ABI directly: Go's high-level Stop is an
+	// intentional no-op before Start, but C callers may invoke server_stop.
+	if err := statusError(server.api.serverStop(server.ptr)); err != nil {
+		t.Fatalf("native mma_server_stop before Start: %v", err)
+	}
+	if err := server.Start(); err != nil {
+		t.Fatalf("Start after Stop-before-Start: %v", err)
+	}
+	if got, err := server.BoundPort(); err != nil || got == 0 {
+		t.Fatalf("BoundPort() = (%d, %v), want a non-zero ephemeral port", got, err)
+	}
+}

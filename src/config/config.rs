@@ -52,7 +52,7 @@ impl Default for Config {
             frame_config: FramerConfig::default(),
             max_batch: 255,
             max_in_flight: 1024,
-            max_connections: 128_000,
+            max_connections: 1024,
             drain_timeout: Duration::from_secs(2),
             shutdown_grace: Duration::from_secs(10),
             request_timeout: Duration::from_secs(10),
@@ -86,6 +86,22 @@ impl Config {
         }
 
         if self.socket_backoff > MAX_SOCKET_BACKOFF {
+            return Err(ConfigError::Timeout);
+        }
+
+        if self.drain_timeout.is_zero() {
+            return Err(ConfigError::Timeout);
+        }
+
+        if self.write_timeout.is_zero() {
+            return Err(ConfigError::Timeout);
+        }
+
+        if self.request_timeout.is_zero() {
+            return Err(ConfigError::Timeout);
+        }
+
+        if self.shutdown_grace.is_zero() {
             return Err(ConfigError::Timeout);
         }
 
@@ -156,6 +172,9 @@ pub const MIN_HEADER_LEN: u8 = 17;
 pub const RESERVED_SUFFIX: u8 = 12;
 impl FramerConfig {
     pub fn validate(&self) -> Result<(), ()> {
+        if self.max_message_length < 1 {
+            return Err(());
+        }
         if self.header_length < MIN_HEADER_LEN {
             return Err(());
         }
@@ -204,7 +223,7 @@ impl Default for FramerConfig {
             options_order: 2,
             payload_order: 3,
             options_key_first: true,
-            header_length: MIN_HEADER_LEN + RESERVED_SUFFIX,
+            header_length: MIN_HEADER_LEN,
             big_bytes_config: BigBytesConfig::new(),
         }
     }

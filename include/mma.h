@@ -99,6 +99,11 @@ typedef struct MMA_RequestInfo {
  * move the request to an application-owned executor, then release it exactly
  * once after the deferred work is finished.
  *
+ * callback and user_data are borrowed by the server. The callback function and
+ * the object referenced by user_data must remain valid until an external
+ * server_stop/server_destroy call has joined the runtime. Do not throw C++
+ * exceptions or unwind through a callback boundary.
+ *
  * Route callbacks must complete the request with mma_request_complete().
  * Channel and lifecycle callbacks are notifications and do not return a
  * response.
@@ -114,7 +119,20 @@ typedef void (*MMA_ChannelCallback)(
     void *user_data
 );
 
-/* Server configuration and lifecycle. */
+/*
+ * Server configuration and lifecycle.
+ *
+ * Thread-safety contract:
+ * - Calls that access the same MMA_Server (create/register/start/local_port/
+ *   get_handle/stop/destroy) must be externally serialized by the caller.
+ * - Do not destroy MMA_Server from one of its callbacks. A callback may request
+ *   stop, but a non-runtime thread must later call stop/destroy to join it.
+ * - MMA_ServerHandle is independently owned. Concurrent send/change_config
+ *   calls are supported while the handle remains alive; destruction must not
+ *   race with operations on that same handle.
+ * - A request handle may be used concurrently only after each asynchronous
+ *   user has successfully retained it; every retain must have one release.
+ */
 int32_t mma_server_config_default(MMA_ServerConfig *output);
 int32_t mma_server_create(const MMA_ServerConfig *config, MMA_Server **output);
 int32_t mma_server_register_route(
@@ -132,7 +150,11 @@ int32_t mma_server_local_port(const MMA_Server *server, uint16_t *port);
 int32_t mma_server_stop(MMA_Server *server);
 void mma_server_destroy(MMA_Server *server);
 
-/* Request lifetime and inspection. Retain inside callback before deferring. */
+/*
+ * Request lifetime and inspection. Retain inside callback before deferring.
+ * Pointers returned by get_info/option_at are borrowed from the request and
+ * remain valid only while the caller owns a live request reference.
+ */
 int32_t mma_request_retain(MMA_Request *request);
 void mma_request_release(MMA_Request *request);
 int32_t mma_request_get_info(

@@ -14,7 +14,9 @@ The package loads exactly one native library:
 
 Set `MMA_NATIVE_DIR` to the directory containing that library to use a local
 build. Otherwise the package downloads the platform archive matching
-`MMA_NATIVE_VERSION` or the Go module version and verifies its SHA-256 file.
+`MMA_NATIVE_VERSION` or the Go module version and verifies its SHA-256 file. A cached immutable
+versioned tag is reused; the moving `latest` channel is refreshed every six
+hours. Set `MMA_NATIVE_REFRESH=1` to force a refresh.
 
 PowerShell example:
 
@@ -40,9 +42,10 @@ engine rejects attempts to change TLS settings while it is running.
 
 ## Callback and ownership model
 
-Native callbacks are invoked synchronously by the Rust/Tokio runtime. The
-package callbacks return quickly and dispatch user handlers in Go goroutines.
-For route callbacks, the binding calls `mma_request_retain` before returning
+Native callbacks are invoked synchronously by the Rust/Tokio runtime. Route
+callbacks return quickly: the binding retains the request and dispatches the
+user route handler to a Go goroutine. For route callbacks, the binding calls
+`mma_request_retain` before returning
 to Rust, copies request data in a Go goroutine, completes the request, and
 then calls `mma_request_release`. This allows route work to continue without
 occupying a Tokio worker.
@@ -54,9 +57,16 @@ the copied `Request` into an application-owned Go worker when longer work is
 required. They do not need `retain/release` because no native request pointer
 escapes the callback.
 
-Request metadata, route, payload, option keys, and option values are copied
-into Go-owned memory. Go applications never reinterpret the opaque
-`MMA_Request` pointer as a Go struct.
+Request payload, route, option keys, and option values are copied into one
+Go-owned byte allocation. `Payload` is a bounded mutable slice; route and
+option strings refer to non-overlapping immutable ranges of the same backing
+allocation. This avoids one allocation per string while keeping the public
+`Request` safe after the native request is released. The option descriptor
+slice is allocated separately. For up to eight options, temporary native
+pointer/length metadata is stack-backed. The callback-registration table uses
+immutable atomic snapshots, so callback lookup does not take a mutex on the
+request hot path. Go applications never reinterpret the opaque `MMA_Request`
+pointer as a Go struct.
 
 Route handlers construct a native response through `ResponseBuilder`. The
 binding completes the request with `mma_request_complete`. The C ABI consumes
@@ -72,6 +82,21 @@ response channel.
 The native request timeout does not forcibly terminate a Go handler. A handler
 that finishes after timeout receives `MMA_REQUEST_CANCELLED` when its response
 is submitted. Its retained request is still released normally.
+
+Do not call `Server.Stop` or `Server.Close` from a route or channel handler.
+`Close` destroys the native server and joins its runtime thread; invoking it
+from work that the runtime is currently awaiting can deadlock or detach
+shutdown from the caller. `Stop` called from a native callback only requests
+shutdown and cannot perform the join there. A route handler that calls `Stop`
+from its Go worker can also delay graceful shutdown because the server is
+waiting for that route to complete. Signal shutdown to an application-owned
+goroutine and call `Stop`/`Close` there. `Stop` before `Start` is a no-op and
+does not prevent a later start.
+
+The copy is intentional: the native request is released after the handler
+returns, while application code may retain the Go `Request`. The payload slice
+has `cap == len`, so appending to it cannot overwrite the adjacent string data
+in the shared backing allocation.
 
 ## TLS
 

@@ -21,31 +21,7 @@ async fn main() {
         tls_handshake_timeout: Duration::from_secs(10),
     });
 
-    let config = Config {
-        address: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8080),
-        frame_config: FramerConfig {
-            opcode_pos: 1,
-            version_pos: 4,
-            max_message_length: 10 * 1000 * 1000,
-            route_len_pos: 6,
-            options_count_pos: 7,
-            route_order: 3,
-            options_order: 2,
-            payload_order: 1,
-            options_key_first: true,
-            header_length: 29,
-            big_bytes_config: BigBytesConfig {
-                options_len_order: 1,
-                payload_len_order: 2,
-                req_id_order: 3,
-            },
-        },
-        max_batch: 65535,
-        max_in_flight: 65535,
-        max_connections: 128_000,
-        tls_config: Some((*tls_config).clone()),
-        ..Default::default()
-    };
+    let config = Config::default();
 
     let mut router = Router::new();
 
@@ -135,7 +111,6 @@ async fn echo(req: Request, mut res: Response) -> Response {
 
 async fn change(_req: Request, res: Response, handle: ServerHandle, tls: TlsConfig) -> Response {
     let config = Config {
-        address: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8080),
         frame_config: FramerConfig {
             opcode_pos: 1,
             version_pos: 4,
@@ -153,9 +128,6 @@ async fn change(_req: Request, res: Response, handle: ServerHandle, tls: TlsConf
                 req_id_order: 3,
             },
         },
-        max_batch: 65535,
-        max_in_flight: 65535,
-        max_connections: 128_000,
         tls_config: Some(tls),
         ..Default::default()
     };

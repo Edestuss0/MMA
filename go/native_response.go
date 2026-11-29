@@ -48,18 +48,18 @@ func (b *ResponseBuilder) AddOption(key, value string) error {
 	if key == "" || value == "" || strings.IndexByte(key, 0) >= 0 || strings.IndexByte(value, 0) >= 0 {
 		return fmt.Errorf("%w: option key and value must be non-empty and cannot contain NUL", ErrInvalidArgument)
 	}
-	keyBytes := []byte(key)
-	valueBytes := []byte(value)
-	if len(keyBytes) > 65535 || len(valueBytes) > 65535 {
+	if len(key) > 65535 || len(value) > 65535 {
 		return fmt.Errorf("%w: option key and value must not exceed 65535 bytes", ErrInvalidArgument)
 	}
+	// The native function copies both byte ranges before returning. Passing
+	// string storage directly avoids two temporary []byte allocations.
 	err := statusError(b.api.responseAddOption(
 		b.response,
-		byteSlicePointer(keyBytes), uintptr(len(keyBytes)),
-		byteSlicePointer(valueBytes), uintptr(len(valueBytes)),
+		stringDataPointer(key), uintptr(len(key)),
+		stringDataPointer(value), uintptr(len(value)),
 	))
-	runtime.KeepAlive(keyBytes)
-	runtime.KeepAlive(valueBytes)
+	runtime.KeepAlive(key)
+	runtime.KeepAlive(value)
 	return err
 }
 

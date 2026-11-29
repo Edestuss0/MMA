@@ -21,26 +21,85 @@ type channelRegistration struct {
 	handler ChannelHandler
 }
 
-var (
-	nextCallbackID atomic.Uint64
-	callbackTable  sync.Map // uintptr -> routeRegistration or channelRegistration
-)
+// callbackMap is immutable after publication. Registrations are added and
+// removed only during server setup/teardown, while callbacks perform a lookup
+// for every request. An atomic snapshot keeps the hot read path lock-free.
+type callbackMap map[uintptr]any
+
+type callbackRegistry struct {
+	next     atomic.Uint64
+	writeMu  sync.Mutex
+	snapshot atomic.Pointer[callbackMap]
+}
+
+var callbackTable callbackRegistry
+
+func init() {
+	empty := make(callbackMap)
+	callbackTable.snapshot.Store(&empty)
+}
 
 func keepCallback(callback any) uintptr {
+	callbackTable.writeMu.Lock()
+	defer callbackTable.writeMu.Unlock()
+
+	current := callbackTable.snapshot.Load()
 	for {
-		id := uintptr(nextCallbackID.Add(1))
-		if id == 0 {
+		n := callbackTable.next.Add(1)
+		id := uintptr(n)
+		if n == 0 || id == 0 || uint64(id) != n {
 			continue
 		}
-		if _, loaded := callbackTable.LoadOrStore(id, callback); !loaded {
-			return id
+		if _, exists := (*current)[id]; exists {
+			continue
 		}
+
+		next := make(callbackMap, len(*current)+1)
+		for key, value := range *current {
+			next[key] = value
+		}
+		next[id] = callback
+		callbackTable.snapshot.Store(&next)
+		return id
 	}
 }
 
-func releaseCallback(id uintptr) { callbackTable.Delete(id) }
+func releaseCallback(id uintptr) {
+	if id == 0 {
+		return
+	}
 
-func callbackByID(id uintptr) (any, bool) { return callbackTable.Load(id) }
+	callbackTable.writeMu.Lock()
+	defer callbackTable.writeMu.Unlock()
+
+	current := callbackTable.snapshot.Load()
+	if current == nil {
+		return
+	}
+	if _, exists := (*current)[id]; !exists {
+		return
+	}
+
+	next := make(callbackMap, len(*current)-1)
+	for key, value := range *current {
+		if key != id {
+			next[key] = value
+		}
+	}
+	callbackTable.snapshot.Store(&next)
+}
+
+func callbackByID(id uintptr) (any, bool) {
+	if id == 0 {
+		return nil, false
+	}
+	current := callbackTable.snapshot.Load()
+	if current == nil {
+		return nil, false
+	}
+	value, ok := (*current)[id]
+	return value, ok
+}
 
 func readNativeRequestInfo(api *nativeAPI, request unsafe.Pointer) (nativeRequestInfo, error) {
 	if request == nil {
@@ -62,16 +121,14 @@ func requestFromNative(api *nativeAPI, request unsafe.Pointer) (*Request, error)
 	return requestFromNativeInfo(api, request, info)
 }
 
-func requestFromNativeInfo(api *nativeAPI, request unsafe.Pointer, info nativeRequestInfo) (*Request, error) {
-	route, err := copyNativeBytes(info.route, info.routeLen)
-	if err != nil {
-		return nil, err
-	}
-	payload, err := copyNativeBytes(info.payload, info.payloadLen)
-	if err != nil {
-		return nil, err
-	}
+type nativeOptionView struct {
+	keyPointer   unsafe.Pointer
+	keyLength    uintptr
+	valuePointer unsafe.Pointer
+	valueLength  uintptr
+}
 
+func requestFromNativeInfo(api *nativeAPI, request unsafe.Pointer, info nativeRequestInfo) (*Request, error) {
 	var nativeCount uintptr
 	if err := statusError(api.requestOptionCount(request, unsafe.Pointer(&nativeCount))); err != nil {
 		return nil, err
@@ -81,43 +138,158 @@ func requestFromNativeInfo(api *nativeAPI, request unsafe.Pointer, info nativeRe
 		return nil, ErrInvalidArgument
 	}
 
-	options := make([]Option, 0, count)
-	for index := 0; index < count; index++ {
-		var keyPointer unsafe.Pointer
-		var keyLength uintptr
-		var valuePointer unsafe.Pointer
-		var valueLength uintptr
-
+	// Collect borrowed slices first, then copy request bytes into one owned
+	// allocation. Most requests have only a handful of options, so keep their
+	// metadata on the stack and allocate only for unusually large option sets.
+	var inlineViews [8]nativeOptionView
+	var views []nativeOptionView
+	if count <= len(inlineViews) {
+		views = inlineViews[:count]
+	} else {
+		views = make([]nativeOptionView, count)
+	}
+	for index := range views {
+		view := nativeOptionView{}
 		if err := statusError(api.requestOptionAt(
 			request,
 			uintptr(index),
-			unsafe.Pointer(&keyPointer),
-			unsafe.Pointer(&keyLength),
-			unsafe.Pointer(&valuePointer),
-			unsafe.Pointer(&valueLength),
+			unsafe.Pointer(&view.keyPointer),
+			unsafe.Pointer(&view.keyLength),
+			unsafe.Pointer(&view.valuePointer),
+			unsafe.Pointer(&view.valueLength),
 		)); err != nil {
 			return nil, err
 		}
-
-		key, err := copyNativeBytes(keyPointer, keyLength)
-		if err != nil {
-			return nil, err
-		}
-		value, err := copyNativeBytes(valuePointer, valueLength)
-		if err != nil {
-			return nil, err
-		}
-		options = append(options, Option{Key: string(key), Value: string(value)})
+		views[index] = view
 	}
 
-	return &Request{
+	payload, route, options, requestStorage, err := copyNativeRequestData(
+		info.payload,
+		info.payloadLen,
+		info.route,
+		info.routeLen,
+		views,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	result := &Request{
 		Opcode:  RequestOpcode(info.opcode),
 		Version: info.version,
 		ReqID:   info.requestID,
-		Route:   string(route),
+		Route:   route,
 		Options: options,
 		Payload: payload,
-	}, nil
+	}
+	// Payload and all strings refer to disjoint ranges of requestStorage.
+	// Strings retain their backing allocation after this function returns;
+	// Payload is a bounded mutable slice into the same allocation.
+	runtime.KeepAlive(requestStorage)
+	return result, nil
+}
+
+func copyNativeRequestStrings(
+	routePointer unsafe.Pointer,
+	routeLength uintptr,
+	views []nativeOptionView,
+) (string, []Option, []byte, error) {
+	_, route, options, storage, err := copyNativeRequestData(
+		nil, 0, routePointer, routeLength, views,
+	)
+	return route, options, storage, err
+}
+
+// copyNativeRequestData copies all native-owned request bytes into one Go
+// allocation. Payload is exposed as a bounded mutable []byte; route and
+// option fields are immutable strings over disjoint ranges of that allocation.
+func copyNativeRequestData(
+	payloadPointer unsafe.Pointer,
+	payloadLength uintptr,
+	routePointer unsafe.Pointer,
+	routeLength uintptr,
+	views []nativeOptionView,
+) ([]byte, string, []Option, []byte, error) {
+	payloadSize, err := nativeSizeToInt(payloadLength)
+	if err != nil {
+		return nil, "", nil, nil, err
+	}
+	routeSize, err := nativeSizeToInt(routeLength)
+	if err != nil {
+		return nil, "", nil, nil, err
+	}
+
+	maxInt := int(^uint(0) >> 1)
+	total := payloadSize
+	if routeSize > maxInt-total {
+		return nil, "", nil, nil, ErrInvalidArgument
+	}
+	total += routeSize
+	addSize := func(size uintptr) error {
+		n, err := nativeSizeToInt(size)
+		if err != nil {
+			return err
+		}
+		if n > maxInt-total {
+			return ErrInvalidArgument
+		}
+		total += n
+		return nil
+	}
+	for _, view := range views {
+		if err := addSize(view.keyLength); err != nil {
+			return nil, "", nil, nil, err
+		}
+		if err := addSize(view.valueLength); err != nil {
+			return nil, "", nil, nil, err
+		}
+	}
+
+	storage := make([]byte, total)
+	if payloadSize > 0 {
+		if payloadPointer == nil {
+			return nil, "", nil, nil, ErrInvalidArgument
+		}
+		copy(storage[:payloadSize], unsafe.Slice((*byte)(payloadPointer), payloadSize))
+	}
+	payload := storage[:payloadSize:payloadSize]
+	cursor := payloadSize
+	copyField := func(pointer unsafe.Pointer, size uintptr) (string, error) {
+		n, err := nativeSizeToInt(size)
+		if err != nil {
+			return "", err
+		}
+		if n == 0 {
+			return "", nil
+		}
+		if pointer == nil || n > len(storage)-cursor {
+			return "", ErrInvalidArgument
+		}
+
+		field := storage[cursor : cursor+n]
+		copy(field, unsafe.Slice((*byte)(pointer), n))
+		value := unsafe.String(unsafe.SliceData(field), n)
+		cursor += n
+		return value, nil
+	}
+
+	route, err := copyField(routePointer, routeLength)
+	if err != nil {
+		return nil, "", nil, nil, err
+	}
+	options := make([]Option, len(views))
+	for index, view := range views {
+		key, err := copyField(view.keyPointer, view.keyLength)
+		if err != nil {
+			return nil, "", nil, nil, err
+		}
+		value, err := copyField(view.valuePointer, view.valueLength)
+		if err != nil {
+			return nil, "", nil, nil, err
+		}
+		options[index] = Option{Key: key, Value: value}
+	}
+	return payload, route, options, storage, nil
 }
 
 func copyNativeBytes(pointer unsafe.Pointer, size uintptr) ([]byte, error) {
@@ -175,6 +347,8 @@ func nativeRouteCallbackImpl(request unsafe.Pointer, userData uintptr) {
 		return
 	}
 
+	// Retain while still inside the native callback. Once retained, the Go
+	// worker may safely inspect request buffers after Rust returns from C.
 	if err := statusError(registration.api.requestRetain(request)); err != nil {
 		log.Printf("MMA request retain failed: %v", err)
 		return
@@ -193,7 +367,8 @@ func dispatchRoute(registration routeRegistration, request unsafe.Pointer) {
 		requestID = info.requestID
 	}
 
-	goRequest, requestErr := (*Request)(nil), infoErr
+	var goRequest *Request
+	requestErr := infoErr
 	if requestErr == nil {
 		goRequest, requestErr = requestFromNativeInfo(api, request, info)
 	}
@@ -245,7 +420,8 @@ func completeNativeResponse(api *nativeAPI, request, response unsafe.Pointer, ow
 	status := api.requestComplete(request, response)
 	if status == MMAInvalidArgument {
 		// The C ABI explicitly leaves ownership with the caller only for
-		// INVALID_ARGUMENT (for example, a non-response notification).
+		// INVALID_ARGUMENT (for example, a non-response notification or a
+		// mismatched request ID).
 		api.responseDestroy(response)
 		*owned = false
 		log.Printf("MMA request completion rejected the response: %v", statusError(status))
@@ -272,8 +448,8 @@ func isNativeRequestCancelled(api *nativeAPI, request unsafe.Pointer) bool {
 // nativeChannelCallback is the purego callback trampoline.
 //
 // purego's Windows callback implementation requires exactly one uintptr-sized
-// result. The Rust C ABI declares MMA_ChannelCallback as returning void, so
-// Rust ignores this zero return value.
+// result. The Rust C ABI declares MMA_ChannelCallback as returning void, so Rust
+// ignores this zero return value.
 func nativeChannelCallback(
 	_ purego.CDecl,
 	request unsafe.Pointer,
@@ -284,12 +460,11 @@ func nativeChannelCallback(
 	return 0
 }
 
-// nativeChannelCallbackImpl is shared by channel-message and lifecycle
-// callbacks. The request is copied and the handler is invoked inline so
-// messages from a single TCP connection retain their delivery order. Channel
-// handlers should therefore be short and non-blocking; they can enqueue the
-// copied Request to an application-owned worker and return if more work is
-// required.
+// nativeChannelCallbackImpl copies request data and invokes the Go handler
+// inline. This deliberately preserves the native per-connection ordering
+// contract and avoids one goroutine allocation per channel message. Handlers
+// must remain short/non-blocking; applications should enqueue heavy work into
+// their own bounded worker pool.
 func nativeChannelCallbackImpl(
 	request unsafe.Pointer,
 	connectionID uint32,
@@ -312,9 +487,6 @@ func nativeChannelCallbackImpl(
 		return
 	}
 
-	// The C callback owns a live Arc while this function is running. All
-	// request buffers are copied before returning to Rust, so retain is not
-	// necessary for this synchronous channel/lifecycle path.
 	goRequest, err := requestFromNative(registration.api, request)
 	if err != nil {
 		log.Printf("MMA channel request decoding failed: %v", err)
