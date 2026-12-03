@@ -45,7 +45,7 @@ func TestCreateServerAndRegisterCallbacks(t *testing.T) {
 		}
 	}()
 
-	if err := server.RegisterRoute("go_echo", func(request *Request, response *ResponseBuilder) error {
+	if err := server.RegisterRoute("go_echo", func(request *RequestInfo, response *ResponseBuilder) error {
 		if err := response.SetStatus(StatusOK); err != nil {
 			return err
 		}
@@ -54,19 +54,19 @@ func TestCreateServerAndRegisterCallbacks(t *testing.T) {
 		t.Fatalf("RegisterRoute: %v", err)
 	}
 
-	if err := server.RegisterChannelHandler("go_chat", func(*Request, uint32) error {
+	if err := server.RegisterChannelHandler("go_chat", func(*RequestInfo, uint32) error {
 		return nil
 	}); err != nil {
 		t.Fatalf("RegisterChannelHandler: %v", err)
 	}
 
-	if err := server.RegisterOnChannelConnectHandler(func(*Request, uint32) error {
+	if err := server.RegisterOnChannelConnectHandler(func(*RequestInfo, uint32) error {
 		return nil
 	}); err != nil {
 		t.Fatalf("RegisterOnChannelConnectHandler: %v", err)
 	}
 
-	if err := server.RegisterOnChannelDisconnectHandler(func(*Request, uint32) error {
+	if err := server.RegisterOnChannelDisconnectHandler(func(*RequestInfo, uint32) error {
 		return nil
 	}); err != nil {
 		t.Fatalf("RegisterOnChannelDisconnectHandler: %v", err)

@@ -10,9 +10,12 @@ import (
 	"github.com/ebitengine/purego"
 )
 
+const requiredNativeABIVersion uint32 = 3
+
 type nativeAPI struct {
 	library uintptr
 
+	abiVersion               func() uint32
 	serverConfigDefault      func(unsafe.Pointer) int32
 	serverCreate             func(unsafe.Pointer, unsafe.Pointer) int32
 	serverRegisterRoute      func(unsafe.Pointer, unsafe.Pointer, uintptr, uintptr, uintptr) int32
@@ -22,26 +25,14 @@ type nativeAPI struct {
 	serverStart              func(unsafe.Pointer) int32
 	serverLocalPort          func(unsafe.Pointer, unsafe.Pointer) int32
 	serverStop               func(unsafe.Pointer) int32
-	serverDestroy            func(unsafe.Pointer)
+	serverDestroyChecked     func(unsafe.Pointer) int32
 
 	serverGetHandle           func(unsafe.Pointer, unsafe.Pointer) int32
 	serverHandleDestroy       func(unsafe.Pointer)
-	serverHandleSendToChannel func(unsafe.Pointer, uint32, unsafe.Pointer) int32
+	serverHandleSendToChannel func(unsafe.Pointer, uint32, uint32, unsafe.Pointer) int32
 	serverHandleChangeConfig  func(unsafe.Pointer, unsafe.Pointer) int32
 
-	requestRetain      func(unsafe.Pointer) int32
-	requestRelease     func(unsafe.Pointer)
-	requestGetInfo     func(unsafe.Pointer, unsafe.Pointer) int32
-	requestOptionCount func(unsafe.Pointer, unsafe.Pointer) int32
-	requestOptionAt    func(unsafe.Pointer, uintptr, unsafe.Pointer, unsafe.Pointer, unsafe.Pointer, unsafe.Pointer) int32
-	requestIsCancelled func(unsafe.Pointer, unsafe.Pointer) int32
-	requestComplete    func(unsafe.Pointer, unsafe.Pointer) int32
-
-	responseNew        func(uint32) unsafe.Pointer
-	responseSetStatus  func(unsafe.Pointer, uint8) int32
-	responseSetPayload func(unsafe.Pointer, unsafe.Pointer, uintptr) int32
-	responseAddOption  func(unsafe.Pointer, unsafe.Pointer, uintptr, unsafe.Pointer, uintptr) int32
-	responseDestroy    func(unsafe.Pointer)
+	requestComplete func(unsafe.Pointer, unsafe.Pointer) int32
 
 	routeCallback   uintptr
 	channelCallback uintptr
@@ -74,6 +65,16 @@ func getNativeAPI() (*nativeAPI, error) {
 	}
 
 	api := &nativeAPI{library: library}
+	if err := bindNativeFunction(library, "mma_abi_version", &api.abiVersion); err != nil {
+		_ = closeNativeLibrary(library)
+		return nil, fmt.Errorf("native library does not expose the MMA ABI version; rebuild the Rust library for ABI 3: %w", err)
+	}
+	version := api.abiVersion()
+	if version != requiredNativeABIVersion {
+		_ = closeNativeLibrary(library)
+		return nil, fmt.Errorf("MMA ABI mismatch: Go binding requires ABI %d, native library reports ABI %d; rebuild the Rust library from the matching source", requiredNativeABIVersion, version)
+	}
+
 	bindings := []struct {
 		name string
 		fn   any
@@ -87,23 +88,12 @@ func getNativeAPI() (*nativeAPI, error) {
 		{"mma_server_start", &api.serverStart},
 		{"mma_server_local_port", &api.serverLocalPort},
 		{"mma_server_stop", &api.serverStop},
-		{"mma_server_destroy", &api.serverDestroy},
+		{"mma_server_destroy_checked", &api.serverDestroyChecked},
 		{"mma_server_get_handle", &api.serverGetHandle},
 		{"mma_server_handle_destroy", &api.serverHandleDestroy},
 		{"mma_server_handle_send_to_channel", &api.serverHandleSendToChannel},
 		{"mma_server_handle_change_config", &api.serverHandleChangeConfig},
-		{"mma_request_retain", &api.requestRetain},
-		{"mma_request_release", &api.requestRelease},
-		{"mma_request_get_info", &api.requestGetInfo},
-		{"mma_request_option_count", &api.requestOptionCount},
-		{"mma_request_option_at", &api.requestOptionAt},
-		{"mma_request_is_cancelled", &api.requestIsCancelled},
 		{"mma_request_complete", &api.requestComplete},
-		{"mma_response_new", &api.responseNew},
-		{"mma_response_set_status", &api.responseSetStatus},
-		{"mma_response_set_payload", &api.responseSetPayload},
-		{"mma_response_add_option", &api.responseAddOption},
-		{"mma_response_destroy", &api.responseDestroy},
 	}
 
 	for _, binding := range bindings {

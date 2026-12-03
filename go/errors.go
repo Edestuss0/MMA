@@ -17,6 +17,8 @@ var (
 	ErrClosed                  = errors.New("object is closed")
 	ErrRequestAlreadyCompleted = errors.New("request is already completed")
 	ErrRequestCancelled        = errors.New("request was cancelled or timed out")
+	ErrCallbackContext         = errors.New("operation cannot join or destroy the server from a native callback")
+	ErrCallbackRegistryFull    = errors.New("MMA callback registry is full (maximum 65535 active registrations)")
 	// Deprecated: purego does not require CGO. Kept for source compatibility.
 	ErrCGODisabled = errors.New("legacy CGO wrapper is disabled")
 )
@@ -53,6 +55,8 @@ func (e *StatusError) Unwrap() error {
 		return ErrRequestAlreadyCompleted
 	case MMARequestCancelled:
 		return ErrRequestCancelled
+	case MMACallbackContext:
+		return ErrCallbackContext
 	default:
 		return nil
 	}
@@ -66,6 +70,7 @@ const (
 	MMAServerAlreadyStarted    int32 = -4
 	MMARequestAlreadyCompleted int32 = -5
 	MMARequestCancelled        int32 = -6
+	MMACallbackContext         int32 = -7
 )
 
 func statusError(code int32) error {
@@ -86,6 +91,8 @@ func statusError(code int32) error {
 		message = "request is already completed"
 	case MMARequestCancelled:
 		message = "request was cancelled or timed out"
+	case MMACallbackContext:
+		message = "operation cannot join or destroy the server from a native callback"
 	}
 	return &StatusError{Code: code, Message: message}
 }

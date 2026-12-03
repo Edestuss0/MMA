@@ -1,18 +1,21 @@
 // Package cabi provides Go bindings for the MMA native C ABI.
 //
-// The public Go types intentionally remain independent from the native C
-// structs. Native request and response objects are opaque; this package copies
-// request data into Go-owned memory and builds responses through C ABI calls.
+// RequestInfo is the single public request representation. Synchronous
+// callbacks receive a zero-copy, callback-scoped view; Clone creates an
+// independently owned copy for work that outlives the callback.
 package cabi
 
-import "time"
+import (
+	"time"
+	"unsafe"
+)
 
 type RequestOpcode uint8
 
 const (
-	OpcodeChannel        RequestOpcode = 1 // Channel connection request.
-	OpcodeOnce           RequestOpcode = 2 // One-shot request.
-	OpcodeChannelMessage RequestOpcode = 3 // Message sent on an established channel.
+	OpcodeChannel        RequestOpcode = 1
+	OpcodeOnce           RequestOpcode = 2
+	OpcodeChannelMessage RequestOpcode = 3
 )
 
 type ResponseOpcode uint8
@@ -36,13 +39,80 @@ type Option struct {
 	Value string
 }
 
-type Request struct {
+// RequestInfo describes one decoded MMA request.
+//
+// In synchronous route/channel handlers, Route, Options and Payload are
+// callback-scoped views into Rust-owned request storage. Payload is []byte for
+// direct binary processing, but MUST be treated as read-only and MUST NOT be
+// retained after the callback returns. Clone before modifying or retaining it.
+//
+// RegisterAsyncChannelHandler passes an owned clone of this same type.
+//
+// Field order is intentional: the 4-byte ID and two 1-byte fields are grouped
+// before pointer-sized fields to keep the 64-bit Go representation at 72 bytes.
+type RequestInfo struct {
+	ReqID   uint32
 	Opcode  RequestOpcode
 	Version uint8
-	ReqID   uint32
 	Route   string
-	Options []Option
 	Payload []byte
+	Options []Option
+}
+
+// Clone returns an independently owned RequestInfo. Payload, Route and all
+// option strings share one byte arena, avoiding one allocation per string.
+func (r *RequestInfo) Clone() *RequestInfo {
+	if r == nil {
+		return nil
+	}
+
+	total := len(r.Payload) + len(r.Route)
+	for i := range r.Options {
+		total += len(r.Options[i].Key) + len(r.Options[i].Value)
+	}
+
+	var arena []byte
+	if total != 0 {
+		arena = make([]byte, total)
+	}
+	cursor := 0
+
+	cloneString := func(value string) string {
+		if len(value) == 0 {
+			return ""
+		}
+		end := cursor + len(value)
+		field := arena[cursor:end]
+		copy(field, value)
+		cursor = end
+		return unsafe.String(unsafe.SliceData(field), len(field))
+	}
+
+	var payload []byte
+	if len(r.Payload) != 0 {
+		end := cursor + len(r.Payload)
+		payload = arena[cursor:end:end]
+		copy(payload, r.Payload)
+		cursor = end
+	}
+
+	clone := &RequestInfo{
+		ReqID:   r.ReqID,
+		Opcode:  r.Opcode,
+		Version: r.Version,
+		Route:   cloneString(r.Route),
+		Payload: payload,
+	}
+	if len(r.Options) != 0 {
+		clone.Options = make([]Option, len(r.Options))
+		for i := range r.Options {
+			clone.Options[i] = Option{
+				Key:   cloneString(r.Options[i].Key),
+				Value: cloneString(r.Options[i].Value),
+			}
+		}
+	}
+	return clone
 }
 
 type Response struct {
@@ -73,34 +143,35 @@ type FramerConfig struct {
 	BigBytesConfig   BigBytesConfig
 }
 
+// ServerConfig is a Go-side configuration object, not a C ABI mirror. Its
+// field order groups pointer-sized, 64-bit and 32-bit values to minimize
+// alignment gaps while retaining keyed-literal source compatibility.
 type ServerConfig struct {
 	BindIP         string
-	Port           uint16
-	MaxBatch       uint32
-	MaxInFlight    uint32
-	Framer         FramerConfig
-	MaxConnections uint32
 	DrainTimeout   time.Duration
 	ShutdownGrace  time.Duration
 	RequestTimeout time.Duration
 	WriteTimeout   time.Duration
 	SocketBackoff  time.Duration
+	Framer         FramerConfig
+	MaxBatch       uint32
+	MaxInFlight    uint32
+	MaxConnections uint32
+	Port           uint16
 }
 
-// TLSConfig enables TLS without changing the existing ServerConfig layout.
-// This is an additive API: applications that do not use TLS can continue to
-// construct ServerConfig exactly as before.
+// TLSConfig enables TLS without changing ServerConfig or the native ABI.
 type TLSConfig struct {
 	CertificatePath  string
 	KeyPath          string
 	HandshakeTimeout time.Duration
 }
 
-// RouteHandler handles a one-shot request and mutates its response.
-// The ResponseBuilder is valid only for the duration of the handler call and
-// must not be retained or used concurrently after the handler returns.
-type RouteHandler func(request *Request, response *ResponseBuilder) error
+// RouteHandler runs synchronously on a Tokio worker. It must be short and
+// non-blocking. RequestInfo is borrowed and valid only until the handler
+// returns. Use request.Clone() before retaining data or handing it to a goroutine.
+type RouteHandler func(request *RequestInfo, response *ResponseBuilder) error
 
-// ChannelHandler handles a message or lifecycle notification delivered for a
-// channel connection. Channel handlers do not produce a request response.
-type ChannelHandler func(request *Request, connectionID uint32) error
+// ChannelHandler runs synchronously on a Tokio worker. RequestInfo is borrowed
+// and callback-scoped. Use request.Clone() before retaining it or deferring work.
+type ChannelHandler func(request *RequestInfo, connectionID uint32) error

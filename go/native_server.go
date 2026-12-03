@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 	"unsafe"
 )
@@ -22,7 +23,7 @@ type Server struct {
 }
 
 // NewServer creates a server without TLS. Its public signature is unchanged
-// from MMA-MRC.
+// from the current MMA ABI.
 func NewServer(config ServerConfig) (*Server, error) {
 	return newServer(config, nil)
 }
@@ -72,7 +73,9 @@ func cloneTLSConfig(config *TLSConfig) *TLSConfig {
 
 func (s *Server) finalize() { _ = s.Close() }
 
-// RegisterRoute registers a one-shot route. Register routes before Start.
+// RegisterRoute registers a synchronous one-shot route. Its handler executes
+// on a Tokio worker and must be short/non-blocking. RequestInfo is borrowed and
+// callback-scoped; call Clone before retaining it or starting a goroutine.
 func (s *Server) RegisterRoute(route string, handler RouteHandler) error {
 	if s == nil {
 		return ErrClosed
@@ -80,17 +83,20 @@ func (s *Server) RegisterRoute(route string, handler RouteHandler) error {
 	if handler == nil || !validRoute(route) {
 		return ErrInvalidArgument
 	}
-	id := keepCallback(routeRegistration{api: s.api, handler: handler})
+	id := keepCallback(callbackEntry{api: s.api, route: handler})
+	if id == 0 {
+		return ErrCallbackRegistryFull
+	}
 	return s.registerCallbackRoute(route, id, true)
 }
 
-// Handle is an alias for RegisterRoute.
+// Handle is the concise alias for RegisterRoute.
 func (s *Server) Handle(route string, handler RouteHandler) error {
 	return s.RegisterRoute(route, handler)
 }
 
-// RegisterChannelHandler registers a handler for messages delivered to a
-// channel route.
+// RegisterChannelHandler registers a synchronous channel handler. RequestInfo
+// is borrowed and callback-scoped; handlers must not block the Tokio worker.
 func (s *Server) RegisterChannelHandler(route string, handler ChannelHandler) error {
 	if s == nil {
 		return ErrClosed
@@ -98,7 +104,26 @@ func (s *Server) RegisterChannelHandler(route string, handler ChannelHandler) er
 	if handler == nil || !validRoute(route) {
 		return ErrInvalidArgument
 	}
-	id := keepCallback(channelRegistration{api: s.api, handler: handler})
+	id := keepCallback(callbackEntry{api: s.api, channel: handler})
+	if id == 0 {
+		return ErrCallbackRegistryFull
+	}
+	return s.registerCallbackRoute(route, id, false)
+}
+
+// RegisterAsyncChannelHandler copies the RequestInfo once and invokes the
+// handler on a Go goroutine. The handler receives owned data and may retain it.
+func (s *Server) RegisterAsyncChannelHandler(route string, handler ChannelHandler) error {
+	if s == nil {
+		return ErrClosed
+	}
+	if handler == nil || !validRoute(route) {
+		return ErrInvalidArgument
+	}
+	id := keepCallback(callbackEntry{api: s.api, channel: handler, asyncChannel: true})
+	if id == 0 {
+		return ErrCallbackRegistryFull
+	}
 	return s.registerCallbackRoute(route, id, false)
 }
 
@@ -120,21 +145,9 @@ func (s *Server) registerCallbackRoute(route string, id uintptr, isRoute bool) e
 
 	var status int32
 	if isRoute {
-		status = s.api.serverRegisterRoute(
-			s.ptr,
-			stringDataPointer(route),
-			uintptr(len(route)),
-			s.api.routeCallback,
-			id,
-		)
+		status = s.api.serverRegisterRoute(s.ptr, stringDataPointer(route), uintptr(len(route)), s.api.routeCallback, id)
 	} else {
-		status = s.api.serverRegisterChannel(
-			s.ptr,
-			stringDataPointer(route),
-			uintptr(len(route)),
-			s.api.channelCallback,
-			id,
-		)
+		status = s.api.serverRegisterChannel(s.ptr, stringDataPointer(route), uintptr(len(route)), s.api.channelCallback, id)
 	}
 	runtime.KeepAlive(route)
 	if err := statusError(status); err != nil {
@@ -148,23 +161,32 @@ func (s *Server) registerCallbackRoute(route string, id uintptr, isRoute bool) e
 // RegisterOnChannelConnectHandler registers a callback for channel-connect
 // notifications. The callback has the same public shape as ChannelHandler.
 func (s *Server) RegisterOnChannelConnectHandler(handler ChannelHandler) error {
-	return s.registerLifecycleHandler(handler, true)
+	return s.registerLifecycleHandler(handler, true, false)
 }
 
-// RegisterOnChannelDisconnectHandler registers a callback for channel-
-// disconnect notifications.
 func (s *Server) RegisterOnChannelDisconnectHandler(handler ChannelHandler) error {
-	return s.registerLifecycleHandler(handler, false)
+	return s.registerLifecycleHandler(handler, false, false)
 }
 
-func (s *Server) registerLifecycleHandler(handler ChannelHandler, onConnect bool) error {
+func (s *Server) RegisterOnChannelConnectAsyncHandler(handler ChannelHandler) error {
+	return s.registerLifecycleHandler(handler, true, true)
+}
+
+func (s *Server) RegisterOnChannelDisconnectAsyncHandler(handler ChannelHandler) error {
+	return s.registerLifecycleHandler(handler, false, true)
+}
+
+func (s *Server) registerLifecycleHandler(handler ChannelHandler, onConnect, asynchronous bool) error {
 	if s == nil {
 		return ErrClosed
 	}
 	if handler == nil {
 		return ErrInvalidArgument
 	}
-	id := keepCallback(channelRegistration{api: s.api, handler: handler})
+	id := keepCallback(callbackEntry{api: s.api, channel: handler, asyncChannel: asynchronous})
+	if id == 0 {
+		return ErrCallbackRegistryFull
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -257,9 +279,9 @@ func (s *Server) GetHandle() (*ServerHandle, error) {
 	}
 	handle := &ServerHandle{
 		api:       s.api,
-		ptr:       pointer,
 		tlsConfig: cloneTLSConfig(s.tlsConfig),
 	}
+	handle.ptr.Store((*byte)(pointer))
 	runtime.SetFinalizer(handle, (*ServerHandle).finalize)
 	return handle, nil
 }
@@ -303,30 +325,79 @@ func (s *Server) Close() error {
 
 	s.mu.Lock()
 	pointer := s.ptr
-	s.ptr = nil
+	if pointer == nil {
+		s.mu.Unlock()
+		runtime.SetFinalizer(s, nil)
+		return nil
+	}
 	s.stopping = true
+	s.mu.Unlock()
+
+	// The checked entry point refuses self-destruction from a native callback.
+	// In that case keep both the pointer and callback registrations intact so
+	// the caller can close the server later from an external goroutine.
+	if err := statusError(s.api.serverDestroyChecked(pointer)); err != nil {
+		s.mu.Lock()
+		s.stopping = false
+		s.mu.Unlock()
+		return err
+	}
+
+	s.mu.Lock()
+	s.ptr = nil
+	s.stopping = false
 	handles := s.handles
 	s.handles = nil
 	s.mu.Unlock()
 	runtime.SetFinalizer(s, nil)
-	if pointer == nil {
-		return nil
-	}
-
-	// mma_server_destroy calls stop and joins the runtime thread. Only after it
-	// returns can callback IDs be removed from callbackTable.
-	s.api.serverDestroy(pointer)
 	for _, id := range handles {
 		releaseCallback(id)
 	}
 	return nil
 }
 
+type channelSendScratch struct {
+	info        nativeResponseInfo
+	overflow    []nativeOptionInfo
+	inline      [8]nativeOptionInfo
+	optionCount uint8
+}
+
+var channelSendScratchPool = sync.Pool{
+	New: func() any { return new(channelSendScratch) },
+}
+
+func getChannelSendScratch() *channelSendScratch {
+	s := channelSendScratchPool.Get().(*channelSendScratch)
+	s.info = nativeResponseInfo{}
+	s.optionCount = 0
+	s.overflow = s.overflow[:0]
+	return s
+}
+
+func putChannelSendScratch(s *channelSendScratch) {
+	if s == nil {
+		return
+	}
+	count := int(s.optionCount)
+	if count <= len(s.inline) {
+		clear(s.inline[:count])
+	} else {
+		clear(s.overflow[:count])
+	}
+	s.optionCount = 0
+	s.overflow = s.overflow[:0]
+	s.info = nativeResponseInfo{}
+	channelSendScratchPool.Put(s)
+}
+
 // ServerHandle is independently owned by the native server runtime.
+// Concurrent operations are supported. Close must not race with operations;
+// this is the native C ABI ownership contract and keeps the send hot path free
+// of a per-call mutex.
 type ServerHandle struct {
-	mu        sync.Mutex
 	api       *nativeAPI
-	ptr       unsafe.Pointer
+	ptr       atomic.Pointer[byte]
 	tlsConfig *TLSConfig
 }
 
@@ -336,10 +407,7 @@ func (h *ServerHandle) Close() error {
 	if h == nil {
 		return nil
 	}
-	h.mu.Lock()
-	pointer := h.ptr
-	h.ptr = nil
-	h.mu.Unlock()
+	pointer := unsafe.Pointer(h.ptr.Swap(nil))
 	runtime.SetFinalizer(h, nil)
 	if pointer != nil {
 		h.api.serverHandleDestroy(pointer)
@@ -349,23 +417,31 @@ func (h *ServerHandle) Close() error {
 
 // SendToChannel sends a message to an established channel connection. A
 // connectionID of zero broadcasts according to the native C ABI contract.
+// Concurrent sends are supported. Close must not race with an operation; this
+// follows the native handle ownership contract and avoids a per-send mutex.
 func (h *ServerHandle) SendToChannel(connectionID uint32, message Response) error {
 	if h == nil {
 		return ErrClosed
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.ptr == nil {
+	pointer := unsafe.Pointer(h.ptr.Load())
+	if pointer == nil {
 		return ErrClosed
 	}
-
-	response, err := buildNativeResponse(h.api, message)
+	scratch := getChannelSendScratch()
+	defer putChannelSendScratch(scratch)
+	info, options, err := makeNativeResponseInfo(message.Opcode, message.Payload, message.Options, &scratch.inline, &scratch.overflow)
 	if err != nil {
 		return err
 	}
-	defer h.api.responseDestroy(response)
-
-	return statusError(h.api.serverHandleSendToChannel(h.ptr, connectionID, response))
+	scratch.info = info
+	scratch.optionCount = uint8(len(options))
+	status := h.api.serverHandleSendToChannel(pointer, connectionID, message.ReqID, unsafe.Pointer(&scratch.info))
+	runtime.KeepAlive(message.Payload)
+	runtime.KeepAlive(message.Options)
+	runtime.KeepAlive(options)
+	runtime.KeepAlive(scratch)
+	runtime.KeepAlive(h)
+	return statusError(status)
 }
 
 // ChangeConfig applies a configuration update while preserving the handle's
@@ -374,20 +450,22 @@ func (h *ServerHandle) ChangeConfig(config ServerConfig) error {
 	if h == nil {
 		return ErrClosed
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.ptr == nil {
+	pointer := unsafe.Pointer(h.ptr.Load())
+	if pointer == nil {
 		return ErrClosed
 	}
-	return h.changeConfigLocked(config, h.tlsConfig)
+	err := h.changeConfigLocked(pointer, config, h.tlsConfig)
+	runtime.KeepAlive(h)
+	return err
 }
 
-func (h *ServerHandle) changeConfigLocked(config ServerConfig, tls *TLSConfig) error {
+func (h *ServerHandle) changeConfigLocked(pointer unsafe.Pointer, config ServerConfig, tls *TLSConfig) error {
 	nativeConfig, bindIP, nativeTLS, certificatePath, keyPath, err := buildNativeConfig(config, tls)
 	if err != nil {
 		return err
 	}
-	err = statusError(h.api.serverHandleChangeConfig(h.ptr, unsafe.Pointer(&nativeConfig)))
+	err = statusError(h.api.serverHandleChangeConfig(pointer, unsafe.Pointer(&nativeConfig)))
 	keepNativeConfigAlive(&nativeConfig, bindIP, nativeTLS, certificatePath, keyPath)
+	runtime.KeepAlive(h)
 	return err
 }

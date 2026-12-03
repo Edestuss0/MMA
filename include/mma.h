@@ -8,6 +8,9 @@
 extern "C" {
 #endif
 
+/* ABI 3: unified callback-scoped RequestInfo API. */
+#define MMA_ABI_VERSION 3u
+
 /* Status codes returned by the library. */
 enum {
     MMA_OK = 0,
@@ -16,7 +19,8 @@ enum {
     MMA_SERVER_ERROR = -3,
     MMA_SERVER_ALREADY_STARTED = -4,
     MMA_REQUEST_ALREADY_COMPLETED = -5,
-    MMA_REQUEST_CANCELLED = -6
+    MMA_REQUEST_CANCELLED = -6,
+    MMA_CALLBACK_CONTEXT = -7
 };
 
 /* ResponseOpcode values from src/core/commands.rs. */
@@ -37,8 +41,8 @@ enum {
 /* Opaque library-owned objects. Never allocate these in C. */
 typedef struct MMA_Server MMA_Server;
 typedef struct MMA_ServerHandle MMA_ServerHandle;
-typedef struct MMA_Request MMA_Request;
-typedef struct MMA_Response MMA_Response;
+/* Callback-scoped completion token. It exposes no request data. */
+typedef struct MMA_CompletionToken MMA_CompletionToken;
 
 typedef struct MMA_BigBytesConfig {
     uint8_t options_len_order;
@@ -82,7 +86,19 @@ typedef struct MMA_ServerConfig {
     const MMA_TLSConfig *tls_config;
 } MMA_ServerConfig;
 
-/* route/payload are borrowed slices backed by the retained request. */
+/* A borrowed option descriptor. All bytes remain valid only in the callback. */
+typedef struct MMA_OptionInfo {
+    const uint8_t *key;
+    size_t key_len;
+    const uint8_t *value;
+    size_t value_len;
+} MMA_OptionInfo;
+
+/*
+ * The single request representation used by every route/channel callback.
+ * All pointers, including option descriptors and their byte buffers, are
+ * borrowed and valid only until the callback returns. Do not retain them.
+ */
 typedef struct MMA_RequestInfo {
     const uint8_t *route;
     size_t route_len;
@@ -91,30 +107,35 @@ typedef struct MMA_RequestInfo {
     uint32_t request_id;
     const uint8_t *payload;
     size_t payload_len;
+    const MMA_OptionInfo *options;
+    size_t options_count;
 } MMA_RequestInfo;
 
+/* Response buffers are borrowed and copied/retained before the ABI call returns. */
+typedef struct MMA_ResponseInfo {
+    uint8_t opcode;
+    const uint8_t *payload;
+    size_t payload_len;
+    const MMA_OptionInfo *options;
+    size_t options_count;
+} MMA_ResponseInfo;
+
 /*
- * Callbacks execute synchronously on Tokio runtime worker threads and must
- * return quickly. To defer work, call mma_request_retain() inside the callback,
- * move the request to an application-owned executor, then release it exactly
- * once after the deferred work is finished.
- *
- * callback and user_data are borrowed by the server. The callback function and
- * the object referenced by user_data must remain valid until an external
- * server_stop/server_destroy call has joined the runtime. Do not throw C++
- * exceptions or unwind through a callback boundary.
- *
- * Route callbacks must complete the request with mma_request_complete().
- * Channel and lifecycle callbacks are notifications and do not return a
- * response.
+ * All callbacks execute synchronously on a Tokio runtime worker.
+ * Route callbacks must call mma_request_complete exactly once before returning.
+ * Channel/lifecycle callbacks are notifications and do not return a response.
+ * Keep callbacks short and non-blocking. For longer channel work, use the Go
+ * RegisterAsyncChannelHandler wrapper, which clones RequestInfo before return.
+ * Do not throw C++ exceptions or unwind across a callback boundary.
  */
 typedef void (*MMA_RouteCallback)(
-    MMA_Request *request,
+    MMA_CompletionToken *token,
+    const MMA_RequestInfo *request,
     void *user_data
 );
 
 typedef void (*MMA_ChannelCallback)(
-    MMA_Request *request,
+    const MMA_RequestInfo *request,
     uint32_t connection_id,
     void *user_data
 );
@@ -122,17 +143,15 @@ typedef void (*MMA_ChannelCallback)(
 /*
  * Server configuration and lifecycle.
  *
- * Thread-safety contract:
- * - Calls that access the same MMA_Server (create/register/start/local_port/
- *   get_handle/stop/destroy) must be externally serialized by the caller.
- * - Do not destroy MMA_Server from one of its callbacks. A callback may request
- *   stop, but a non-runtime thread must later call stop/destroy to join it.
- * - MMA_ServerHandle is independently owned. Concurrent send/change_config
- *   calls are supported while the handle remains alive; destruction must not
- *   race with operations on that same handle.
- * - A request handle may be used concurrently only after each asynchronous
- *   user has successfully retained it; every retain must have one release.
+ * Calls accessing the same MMA_Server (create/register/start/local_port/
+ * get_handle/stop/destroy) must be externally serialized by the caller.
+ * Do not destroy MMA_Server from one of its callbacks. A callback may request
+ * stop, but a non-runtime thread must later call stop/destroy to join runtime.
+ * MMA_ServerHandle is independently owned. Concurrent send/change_config calls
+ * are supported while the handle remains alive; destruction must not race with
+ * operations on that same handle.
  */
+uint32_t mma_abi_version(void);
 int32_t mma_server_config_default(MMA_ServerConfig *output);
 int32_t mma_server_create(const MMA_ServerConfig *config, MMA_Server **output);
 int32_t mma_server_register_route(
@@ -149,55 +168,24 @@ int32_t mma_server_start(MMA_Server *server);
 int32_t mma_server_local_port(const MMA_Server *server, uint16_t *port);
 int32_t mma_server_stop(MMA_Server *server);
 void mma_server_destroy(MMA_Server *server);
+int32_t mma_server_destroy_checked(MMA_Server *server);
 
-/*
- * Request lifetime and inspection. Retain inside callback before deferring.
- * Pointers returned by get_info/option_at are borrowed from the request and
- * remain valid only while the caller owns a live request reference.
- */
-int32_t mma_request_retain(MMA_Request *request);
-void mma_request_release(MMA_Request *request);
-int32_t mma_request_get_info(
-    const MMA_Request *request, MMA_RequestInfo *output);
-int32_t mma_request_option_count(
-    const MMA_Request *request, size_t *output);
-int32_t mma_request_option_at(
-    const MMA_Request *request, size_t index,
-    const uint8_t **key, size_t *key_len,
-    const uint8_t **value, size_t *value_len);
-int32_t mma_request_is_cancelled(
-    const MMA_Request *request, uint8_t *output);
-
-/*
- * For route requests, completion consumes response ownership. If the
- * request was already completed or cancelled, the response is still
- * consumed. For non-response notifications this returns INVALID_ARGUMENT;
- * in that case the caller retains ownership of response.
- */
+/* Complete one route request. token is valid only during its route callback. */
 int32_t mma_request_complete(
-    MMA_Request *request, MMA_Response *response);
+    MMA_CompletionToken *token,
+    const MMA_ResponseInfo *response);
 
-/* Response construction. Payload and option buffers are copied. */
-MMA_Response *mma_response_new(uint32_t request_id);
-int32_t mma_response_set_status(MMA_Response *response, uint8_t opcode);
-int32_t mma_response_set_payload(
-    MMA_Response *response, const uint8_t *data, size_t data_len);
-int32_t mma_response_add_option(
-    MMA_Response *response,
-    const uint8_t *key, size_t key_len,
-    const uint8_t *value, size_t value_len);
-void mma_response_destroy(MMA_Response *response);
-
-/* Server handle operations. */
-/* Obtain a handle only after mma_server_start() has returned MMA_OK. */
+/* Obtain a handle only after mma_server_start() returns MMA_OK. */
 int32_t mma_server_get_handle(
-    const MMA_Server *server, MMA_ServerHandle **output);
+    const MMA_Server *server,
+    MMA_ServerHandle **output);
 void mma_server_handle_destroy(MMA_ServerHandle *handle);
-/* Non-blocking send; message is borrowed and is not consumed. conn_id == 0 broadcasts. */
+/* Non-blocking send. Payload/options are copied before return. conn_id == 0 broadcasts. */
 int32_t mma_server_handle_send_to_channel(
     const MMA_ServerHandle *handle,
     uint32_t conn_id,
-    const MMA_Response *message);
+    uint32_t request_id,
+    const MMA_ResponseInfo *message);
 int32_t mma_server_handle_change_config(
     const MMA_ServerHandle *handle,
     const MMA_ServerConfig *config);

@@ -1,40 +1,59 @@
 #![allow(non_camel_case_types)]
 
+//! Unified ABI 3 for MMA.
+//!
+//! There is one callback-scoped request descriptor (`MMA_RequestInfo`).
+//! Route requests receive a callback-scoped completion token; channel and
+//! lifecycle callbacks receive the same request descriptor without a token.
+//! The retained-request API and the previous split callback API are removed.
+
 use crate::config::config::{BigBytesConfig, Config, FramerConfig, TlsConfig};
-
 use crate::core::commands::{Request, Response, ResponseOpcode};
-
 use crate::core::handle::ServerHandle;
 use crate::core::router::Router;
 use crate::core::server::Server;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 
-use std::cell::Cell;
+use std::cell::{Cell, UnsafeCell};
 use std::ffi::{CStr, c_char, c_void};
-
+use std::mem::MaybeUninit;
 use std::net::{IpAddr, SocketAddr};
-
 use std::ptr;
 use std::str::FromStr;
-
-use std::sync::{Arc, Mutex};
-
 use std::sync::mpsc;
-
 use std::thread::{self, JoinHandle};
-
 use std::time::Duration;
 
-use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-// C callbacks execute on Tokio runtime worker threads, not necessarily on
-// the OS thread that owns the runtime's JoinHandle. Track callback context
-// explicitly so a callback can request shutdown without attempting to join
-// the runtime that is currently executing it.
+// ============================================================
+// ABI version and status codes
+// ============================================================
+
+const MMA_ABI_VERSION: u32 = 3;
+
+pub const MMA_OK: i32 = 0;
+pub const MMA_INVALID_ARGUMENT: i32 = -1;
+pub const MMA_INVALID_CONFIG: i32 = -2;
+pub const MMA_SERVER_ERROR: i32 = -3;
+pub const MMA_SERVER_ALREADY_STARTED: i32 = -4;
+pub const MMA_REQUEST_ALREADY_COMPLETED: i32 = -5;
+pub const MMA_REQUEST_CANCELLED: i32 = -6;
+pub const MMA_CALLBACK_CONTEXT: i32 = -7;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mma_abi_version() -> u32 {
+    MMA_ABI_VERSION
+}
+
+// ============================================================
+// Callback context
+// ============================================================
+
 thread_local! {
     static IN_MMA_NATIVE_CALLBACK: Cell<bool> = const { Cell::new(false) };
+    static ACTIVE_COMPLETION_TOKEN: Cell<*mut MMA_CompletionToken> = const { Cell::new(ptr::null_mut()) };
 }
 
 struct NativeCallbackScope {
@@ -58,20 +77,29 @@ fn in_native_callback() -> bool {
     IN_MMA_NATIVE_CALLBACK.with(Cell::get)
 }
 
-// ============================================================
-// Status codes
-// ============================================================
+struct CompletionTokenScope {
+    previous: *mut MMA_CompletionToken,
+}
 
-pub const MMA_OK: i32 = 0;
-pub const MMA_INVALID_ARGUMENT: i32 = -1;
-pub const MMA_INVALID_CONFIG: i32 = -2;
-pub const MMA_SERVER_ERROR: i32 = -3;
-pub const MMA_SERVER_ALREADY_STARTED: i32 = -4;
-pub const MMA_REQUEST_ALREADY_COMPLETED: i32 = -5;
-pub const MMA_REQUEST_CANCELLED: i32 = -6;
+impl CompletionTokenScope {
+    fn enter(token: *mut MMA_CompletionToken) -> Self {
+        let previous = ACTIVE_COMPLETION_TOKEN.with(|active| active.replace(token));
+        Self { previous }
+    }
+}
+
+impl Drop for CompletionTokenScope {
+    fn drop(&mut self) {
+        ACTIVE_COMPLETION_TOKEN.with(|active| active.set(self.previous));
+    }
+}
+
+fn is_active_completion_token(token: *mut MMA_CompletionToken) -> bool {
+    ACTIVE_COMPLETION_TOKEN.with(|active| active.get() == token)
+}
 
 // ============================================================
-// ABI structures
+// C ABI structures
 // ============================================================
 
 #[repr(C)]
@@ -86,19 +114,15 @@ pub struct MMA_BigBytesConfig {
 #[derive(Clone, Copy)]
 pub struct MMA_FramerConfig {
     pub max_message_length: u32,
-
     pub opcode_pos: u8,
     pub version_pos: u8,
     pub route_len_pos: u8,
-
     pub route_order: u8,
     pub payload_order: u8,
     pub options_order: u8,
-
     pub options_count_pos: u8,
     pub options_key_first: u8,
     pub header_length: u8,
-
     pub big_bytes_config: MMA_BigBytesConfig,
 }
 
@@ -115,34 +139,25 @@ pub struct MMA_TLSConfig {
 pub struct MMA_ServerConfig {
     pub bind_ip: *const c_char,
     pub port: u16,
-
     pub max_batch: u32,
     pub max_in_flight: u32,
-
     pub framer: MMA_FramerConfig,
-
     pub max_connections: u32,
-
     pub drain_timeout_ms: u64,
     pub shutdown_grace_ms: u64,
     pub request_timeout_ms: u64,
     pub write_timeout_ms: u64,
     pub socket_backoff_us: u64,
-
     pub tls_config: *const MMA_TLSConfig,
 }
 
 #[repr(C)]
-pub struct MMA_Request {
-    _private: [u8; 0],
-}
-
-/*
- * MMA_Response is opaque to C.
- * Its memory is allocated and released by this library.
- */
-pub struct MMA_Response {
-    inner: Response,
+#[derive(Clone, Copy)]
+pub struct MMA_OptionInfo {
+    pub key: *const u8,
+    pub key_len: usize,
+    pub value: *const u8,
+    pub value_len: usize,
 }
 
 #[repr(C)]
@@ -150,16 +165,32 @@ pub struct MMA_Response {
 pub struct MMA_RequestInfo {
     pub route: *const u8,
     pub route_len: usize,
-
     pub opcode: u8,
     pub version: u8,
-
     pub request_id: u32,
-
     pub payload: *const u8,
     pub payload_len: usize,
+    pub options: *const MMA_OptionInfo,
+    pub options_count: usize,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MMA_ResponseInfo {
+    pub opcode: u8,
+    pub payload: *const u8,
+    pub payload_len: usize,
+    pub options: *const MMA_OptionInfo,
+    pub options_count: usize,
+}
+
+/* Opaque. Valid only while its route callback is executing. */
+#[repr(C)]
+pub struct MMA_CompletionToken {
+    _private: [u8; 0],
+}
+
+/* Opaque server handle. */
 pub struct MMA_ServerHandle {
     inner: ServerHandle,
 }
@@ -168,100 +199,43 @@ pub struct MMA_ServerHandle {
 // Callback types
 // ============================================================
 
-pub type MMA_RouteCallback = Option<extern "C" fn(*mut MMA_Request, *mut c_void)>;
+pub type MMA_RouteCallback =
+    Option<extern "C" fn(*mut MMA_CompletionToken, *const MMA_RequestInfo, *mut c_void)>;
 
-pub type MMA_ChannelCallback = Option<extern "C" fn(*mut MMA_Request, u32, *mut c_void)>;
+pub type MMA_ChannelCallback = Option<extern "C" fn(*const MMA_RequestInfo, u32, *mut c_void)>;
 
 // ============================================================
-// Internal asynchronous request
+// Internal request completion state
 // ============================================================
 
-struct RequestState {
-    /*
-     * Request owns all backing buffers.
-     *
-     * C receives borrowed pointers into this object.
-     * Those pointers remain valid while the corresponding
-     * MMA_AsyncRequest Arc reference is alive.
-     */
+/*
+ * This is a stack object, not an independently retained request.
+ * C/Go may use its opaque token only during the route callback.
+ */
+struct RequestCompletionState {
     request: Request,
-
-    /*
-     * Only route requests have a response sender.
-     * Channel/lifecycle events are fire-and-forget notifications.
-     */
-    response_tx: Mutex<Option<oneshot::Sender<Box<MMA_Response>>>>,
-
-    cancellation: CancellationToken,
-
-    expects_response: bool,
-}
-
-/*
- * Drops cancellation token when the route future is cancelled.
- *
- * This is important because C may still hold an Arc reference
- * after the Tokio route future itself has been dropped.
- */
-struct CancellationGuard {
-    token: CancellationToken,
-    armed: bool,
-}
-
-impl CancellationGuard {
-    const fn new(token: CancellationToken) -> Self {
-        Self { token, armed: true }
-    }
-
-    const fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for CancellationGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            self.token.cancel();
-        }
-    }
-}
-
-/*
- * The C pointer is the data pointer of Arc<RequestState>.
- *
- * C must only use pointers obtained from an active callback,
- * or pointers for which it owns a retained Arc reference.
- */
-const unsafe fn request_state<'a>(request: *const MMA_Request) -> Option<&'a RequestState> {
-    if request.is_null() {
-        return None;
-    }
-
-    let state = request.cast::<RequestState>();
-
-    // SAFETY:
-    // The caller must pass a live MMA_AsyncRequest handle.
-    unsafe { state.as_ref() }
+    response: UnsafeCell<Option<Response>>,
+    completed: Cell<bool>,
 }
 
 // ============================================================
-// Registered handlers
+// Registered callbacks
 // ============================================================
 
 struct RegisteredRoute {
     route: String,
-    callback: extern "C" fn(*mut MMA_Request, *mut c_void),
+    callback: extern "C" fn(*mut MMA_CompletionToken, *const MMA_RequestInfo, *mut c_void),
     user_data: usize,
 }
 
 struct RegisteredChannelHandler {
     route: String,
-    callback: extern "C" fn(*mut MMA_Request, u32, *mut c_void),
+    callback: extern "C" fn(*const MMA_RequestInfo, u32, *mut c_void),
     user_data: usize,
 }
 
 struct RegisteredLifecycleHandler {
-    callback: extern "C" fn(*mut MMA_Request, u32, *mut c_void),
+    callback: extern "C" fn(*const MMA_RequestInfo, u32, *mut c_void),
     user_data: usize,
 }
 
@@ -271,74 +245,68 @@ struct RegisteredLifecycleHandler {
 
 pub struct MMA_Server {
     config: Config,
-
     bound_port: u16,
-
     routes: Vec<RegisteredRoute>,
-
     channel_handlers: Vec<RegisteredChannelHandler>,
-
     on_channel_connect_handler: Option<RegisteredLifecycleHandler>,
-
     on_channel_disconnect_handler: Option<RegisteredLifecycleHandler>,
-
     started: bool,
-
     stop: CancellationToken,
-
     thread: Option<JoinHandle<()>>,
-
     handle: Option<ServerHandle>,
 }
 
 // ============================================================
-// Utility
+// Pointer/slice utilities
 // ============================================================
 
 fn valid_slice<T>(data: *const T, len: usize) -> bool {
     len == 0 || (!data.is_null() && isize::try_from(len).is_ok())
 }
 
-const unsafe fn raw_slice<'a, T>(data: *const T, len: usize) -> &'a [T] {
+unsafe fn raw_slice<'a, T>(data: *const T, len: usize) -> &'a [T] {
     if len == 0 {
         &[]
     } else {
-        // SAFETY:
-        // C must provide a readable, aligned buffer.
+        // SAFETY: caller guarantees a readable, aligned C buffer of `len` items.
         unsafe { std::slice::from_raw_parts(data, len) }
     }
 }
 
+fn parse_route(route: *const u8, route_len: usize) -> Result<String, i32> {
+    if route_len == 0 || route_len > u8::MAX as usize || !valid_slice(route, route_len) {
+        return Err(MMA_INVALID_ARGUMENT);
+    }
+    let bytes = unsafe { raw_slice(route, route_len) };
+    let text = std::str::from_utf8(bytes).map_err(|_| MMA_INVALID_ARGUMENT)?;
+    if text.as_bytes().contains(&0) {
+        return Err(MMA_INVALID_ARGUMENT);
+    }
+    Ok(text.to_owned())
+}
+
 // ============================================================
-// Framer configuration conversion
+// Configuration conversion
 // ============================================================
 
-const fn framer_config_from_c(config: MMA_FramerConfig) -> Option<FramerConfig> {
+fn framer_config_from_c(config: MMA_FramerConfig) -> Option<FramerConfig> {
     if config.options_key_first > 1 {
         return None;
     }
-
     Some(FramerConfig {
         max_message_length: config.max_message_length,
-
         opcode_pos: config.opcode_pos,
         version_pos: config.version_pos,
         route_len_pos: config.route_len_pos,
-
         route_order: config.route_order,
         payload_order: config.payload_order,
         options_order: config.options_order,
-
         options_count_pos: config.options_count_pos,
         options_key_first: config.options_key_first != 0,
-
         header_length: config.header_length,
-
         big_bytes_config: BigBytesConfig {
             options_len_order: config.big_bytes_config.options_len_order,
-
             payload_len_order: config.big_bytes_config.payload_len_order,
-
             req_id_order: config.big_bytes_config.req_id_order,
         },
     })
@@ -347,75 +315,54 @@ const fn framer_config_from_c(config: MMA_FramerConfig) -> Option<FramerConfig> 
 fn framer_config_to_c(config: &FramerConfig) -> MMA_FramerConfig {
     MMA_FramerConfig {
         max_message_length: config.max_message_length,
-
         opcode_pos: config.opcode_pos,
         version_pos: config.version_pos,
         route_len_pos: config.route_len_pos,
-
         route_order: config.route_order,
         payload_order: config.payload_order,
         options_order: config.options_order,
-
         options_count_pos: config.options_count_pos,
         options_key_first: u8::from(config.options_key_first),
-
         header_length: config.header_length,
-
         big_bytes_config: MMA_BigBytesConfig {
             options_len_order: config.big_bytes_config.options_len_order,
-
             payload_len_order: config.big_bytes_config.payload_len_order,
-
             req_id_order: config.big_bytes_config.req_id_order,
         },
     }
 }
 
-// ============================================================
-// Server configuration conversion
-// ============================================================
-
 fn config_from_c(config: &MMA_ServerConfig) -> Option<Config> {
     if config.bind_ip.is_null() {
         return None;
     }
-
-    // SAFETY:
-    // bind_ip must be a valid NUL-terminated C string.
-    let ip_str = unsafe { CStr::from_ptr(config.bind_ip) }.to_str().ok()?;
-
-    let ip_addr = IpAddr::from_str(ip_str).ok()?;
+    let ip_text = unsafe { CStr::from_ptr(config.bind_ip) }.to_str().ok()?;
+    let ip = IpAddr::from_str(ip_text).ok()?;
 
     let tls_config = if config.tls_config.is_null() {
         None
     } else {
-        // SAFETY:
-        // C must provide a valid MMA_TLSConfig.
         let tls = unsafe { &*config.tls_config };
-
         if tls.tls_certificate_path.is_null() || tls.tls_key_path.is_null() {
             return None;
         }
-
-        let cert = unsafe { CStr::from_ptr(tls.tls_certificate_path) }
+        let certificate = unsafe { CStr::from_ptr(tls.tls_certificate_path) }
             .to_str()
             .ok()?
             .to_owned();
-
         let key = unsafe { CStr::from_ptr(tls.tls_key_path) }
             .to_str()
             .ok()?
             .to_owned();
-
         Some(TlsConfig {
-            tls_certificate_path: cert,
+            tls_certificate_path: certificate,
             tls_key_path: key,
             tls_handshake_timeout: Duration::from_millis(tls.tls_handshake_timeout),
         })
     };
 
     Some(Config {
-        address: SocketAddr::new(ip_addr, config.port),
+        address: SocketAddr::new(ip, config.port),
         frame_config: framer_config_from_c(config.framer)?,
         max_batch: config.max_batch,
         max_connections: config.max_connections,
@@ -430,94 +377,186 @@ fn config_from_c(config: &MMA_ServerConfig) -> Option<Config> {
 }
 
 // ============================================================
-// Async request: route dispatch
+// Request descriptor construction
 // ============================================================
 
-async fn invoke_route(
-    callback: extern "C" fn(*mut MMA_Request, *mut c_void),
+fn option_info(option: &(Bytes, Bytes)) -> MMA_OptionInfo {
+    MMA_OptionInfo {
+        key: option.0.as_ptr(),
+        key_len: option.0.len(),
+        value: option.1.as_ptr(),
+        value_len: option.1.len(),
+    }
+}
+
+/*
+ * Options are normally <=8 and use an inline array. The wire format stores the
+ * option count in one byte, so the larger case is bounded at 255 entries.
+ * A stack buffer avoids allocating a descriptor Vec for larger requests.
+ */
+fn with_request_info<R>(
+    request: &Request,
+    callback: impl FnOnce(&MMA_RequestInfo) -> R,
+) -> Result<R, i32> {
+    let make_info = |options: *const MMA_OptionInfo| MMA_RequestInfo {
+        route: request.route.as_ptr(),
+        route_len: request.route.len(),
+        opcode: request.headers.opcode as u8,
+        version: request.headers.version,
+        request_id: request.headers.req_id,
+        payload: request.payload.as_ptr(),
+        payload_len: request.payload.len(),
+        options,
+        options_count: request.options.len(),
+    };
+
+    if request.options.len() > u8::MAX as usize {
+        return Err(MMA_INVALID_ARGUMENT);
+    }
+    if request.options.is_empty() {
+        return Ok(callback(&make_info(ptr::null())));
+    }
+    if request.options.len() <= 8 {
+        let mut inline = [MMA_OptionInfo {
+            key: ptr::null(),
+            key_len: 0,
+            value: ptr::null(),
+            value_len: 0,
+        }; 8];
+        for (slot, option) in inline.iter_mut().zip(request.options.iter()) {
+            *slot = option_info(option);
+        }
+        let info = make_info(inline.as_ptr());
+        return Ok(callback(&info));
+    }
+
+    let mut storage = MaybeUninit::<[MMA_OptionInfo; u8::MAX as usize]>::uninit();
+    let options_ptr = storage.as_mut_ptr().cast::<MMA_OptionInfo>();
+    for (index, option) in request.options.iter().enumerate() {
+        // SAFETY: index is below 255 and this slot is initialized exactly once.
+        unsafe { options_ptr.add(index).write(option_info(option)) };
+    }
+    let info = make_info(options_ptr);
+    // Only the initialized prefix is exposed to the callback.
+    Ok(callback(&info))
+}
+
+// ============================================================
+// Response construction from a borrowed descriptor
+// ============================================================
+
+fn response_from_info(
+    request_id: u32,
+    info: &MMA_ResponseInfo,
+    reusable_payload: Option<&Bytes>,
+) -> Result<Response, i32> {
+    let opcode = ResponseOpcode::from_number(info.opcode).ok_or(MMA_INVALID_ARGUMENT)?;
+    if !valid_slice(info.payload, info.payload_len)
+        || info.options_count > u8::MAX as usize
+        || !valid_slice(info.options, info.options_count)
+    {
+        return Err(MMA_INVALID_ARGUMENT);
+    }
+
+    let mut response = Response::new(request_id);
+    response.headers.opcode = opcode;
+
+    if info.payload_len == 0 {
+        response.payload = Bytes::new();
+    } else if let Some(original) = reusable_payload {
+        if original.len() == info.payload_len && original.as_ptr() == info.payload {
+            // Exact ECHO: share the original Rust Bytes allocation.
+            response.payload = original.clone();
+        } else {
+            response.payload =
+                Bytes::copy_from_slice(unsafe { raw_slice(info.payload, info.payload_len) });
+        }
+    } else {
+        response.payload =
+            Bytes::copy_from_slice(unsafe { raw_slice(info.payload, info.payload_len) });
+    }
+
+    if info.options_count != 0 {
+        let options = unsafe { raw_slice(info.options, info.options_count) };
+        let mut total_bytes = 0usize;
+        for option in options {
+            if option.key_len == 0
+                || option.value_len == 0
+                || option.key_len > u16::MAX as usize
+                || option.value_len > u16::MAX as usize
+                || !valid_slice(option.key, option.key_len)
+                || !valid_slice(option.value, option.value_len)
+            {
+                return Err(MMA_INVALID_ARGUMENT);
+            }
+            total_bytes = total_bytes
+                .checked_add(option.key_len)
+                .and_then(|size| size.checked_add(option.value_len))
+                .ok_or(MMA_INVALID_ARGUMENT)?;
+        }
+
+        let mut arena = BytesMut::with_capacity(total_bytes);
+        for option in options {
+            arena.extend_from_slice(unsafe { raw_slice(option.key, option.key_len) });
+            arena.extend_from_slice(unsafe { raw_slice(option.value, option.value_len) });
+        }
+
+        let mut bytes = arena.freeze();
+        response.options.reserve(info.options_count);
+        for option in options {
+            let key = bytes.split_to(option.key_len);
+            let value = bytes.split_to(option.value_len);
+            response.options.push((key, value));
+        }
+    }
+
+    Ok(response)
+}
+
+// ============================================================
+// Unified callback invocation
+// ============================================================
+
+fn invoke_route(
+    callback: extern "C" fn(*mut MMA_CompletionToken, *const MMA_RequestInfo, *mut c_void),
     request: Request,
     user_data: usize,
 ) -> Response {
     let request_id = request.headers.req_id;
-
-    let (response_tx, response_rx) = oneshot::channel::<Box<MMA_Response>>();
-
-    let cancellation = CancellationToken::new();
-
-    let state = Arc::new(RequestState {
+    let state = RequestCompletionState {
         request,
+        response: UnsafeCell::new(None),
+        completed: Cell::new(false),
+    };
+    let token = (&state as *const RequestCompletionState)
+        .cast_mut()
+        .cast::<MMA_CompletionToken>();
 
-        response_tx: Mutex::new(Some(response_tx)),
-
-        cancellation: cancellation.clone(),
-
-        expects_response: true,
+    let callback_result = with_request_info(&state.request, |info| {
+        let _scope = NativeCallbackScope::enter();
+        let _completion_scope = CompletionTokenScope::enter(token);
+        callback(token, info, user_data as *mut c_void);
     });
 
-    let mut cancellation_guard = CancellationGuard::new(cancellation);
-
-    /*
-     * Borrowed reference held by this future.
-     *
-     * C may call retain() before this callback returns.
-     */
-    let request_handle = Arc::as_ptr(&state) as *mut MMA_Request;
-
-    /*
-     * Important:
-     * The callback must return quickly.
-     * It must schedule I/O/CPU work elsewhere.
-     */
-    {
-        let _callback_scope = NativeCallbackScope::enter();
-        callback(request_handle, user_data as *mut c_void);
+    if callback_result.is_err() {
+        return Response::internal_error(request_id);
     }
 
-    /*
-     * Tokio waits asynchronously here.
-     * No OS thread is occupied while C performs I/O.
-     */
-    match response_rx.await {
-        Ok(response) => {
-            cancellation_guard.disarm();
-
-            response.inner
-        }
-
-        Err(_) => Response::internal_error(request_id),
-    }
+    // Request data and the completion token are invalid after this point.
+    let response = unsafe { (&mut *state.response.get()).take() };
+    response.unwrap_or_else(|| Response::internal_error(request_id))
 }
 
-// ============================================================
-// Async request: channel/lifecycle dispatch
-// ============================================================
-
-fn invoke_async_channel(
-    callback: extern "C" fn(*mut MMA_Request, u32, *mut c_void),
+fn invoke_channel(
+    callback: extern "C" fn(*const MMA_RequestInfo, u32, *mut c_void),
     request: Request,
-    conn_id: u32,
+    connection_id: u32,
     user_data: usize,
 ) {
-    let state = Arc::new(RequestState {
-        request,
-
-        response_tx: Mutex::new(None),
-
-        cancellation: CancellationToken::new(),
-
-        expects_response: false,
+    let _ = with_request_info(&request, |info| {
+        let _scope = NativeCallbackScope::enter();
+        callback(info, connection_id, user_data as *mut c_void);
     });
-
-    let request_handle = Arc::as_ptr(&state) as *mut MMA_Request;
-
-    /*
-     * The callback should enqueue work and return.
-     * If it needs request data later, it must retain the handle.
-     */
-    {
-        let _callback_scope = NativeCallbackScope::enter();
-        callback(request_handle, conn_id, user_data as *mut c_void);
-    }
 }
 
 // ============================================================
@@ -526,77 +565,54 @@ fn invoke_async_channel(
 
 fn router_from_registrations(
     routes: &[RegisteredRoute],
-
     channel_handlers: &[RegisteredChannelHandler],
-
-    on_channel_connect_handler: Option<&RegisteredLifecycleHandler>,
-
-    on_channel_disconnect_handler: Option<&RegisteredLifecycleHandler>,
+    on_connect: Option<&RegisteredLifecycleHandler>,
+    on_disconnect: Option<&RegisteredLifecycleHandler>,
 ) -> Result<Router, String> {
     let mut router = Router::new();
-
-    // --------------------------------------------------------
-    // Routes
-    // --------------------------------------------------------
 
     for route in routes {
         let callback = route.callback;
         let user_data = route.user_data;
-
         router
             .register_route(
                 route.route.clone(),
                 move |request: Request, _response: Response| async move {
-                    invoke_route(callback, request, user_data).await
+                    invoke_route(callback, request, user_data)
                 },
             )
             .map_err(|error| format!("route {:?}: {error}", route.route))?;
     }
 
-    // --------------------------------------------------------
-    // Channel handlers
-    // --------------------------------------------------------
-
     for handler in channel_handlers {
         let callback = handler.callback;
         let user_data = handler.user_data;
-
         router
             .register_channel_handler(
                 handler.route.clone(),
-                move |request: Request, conn_id: u32| async move {
-                    invoke_async_channel(callback, request, conn_id, user_data);
+                move |request: Request, connection_id: u32| async move {
+                    invoke_channel(callback, request, connection_id, user_data);
                 },
             )
             .map_err(|error| format!("channel route {:?}: {error}", handler.route))?;
     }
 
-    // --------------------------------------------------------
-    // On channel connect
-    // --------------------------------------------------------
-
-    if let Some(handler) = on_channel_connect_handler {
+    if let Some(handler) = on_connect {
         let callback = handler.callback;
         let user_data = handler.user_data;
-
         router.register_on_channel_connect_handler(
-            move |request: Request, conn_id: u32| async move {
-                invoke_async_channel(callback, request, conn_id, user_data);
+            move |request: Request, connection_id: u32| async move {
+                invoke_channel(callback, request, connection_id, user_data);
             },
         );
     }
 
-    // --------------------------------------------------------
-    // On channel disconnect
-    // --------------------------------------------------------
-
-    if let Some(handler) = on_channel_disconnect_handler {
+    if let Some(handler) = on_disconnect {
         let callback = handler.callback;
         let user_data = handler.user_data;
-
         router.register_on_channel_disconnect_handler(
-            move |request: Request, conn_id: u32| async move {
-                invoke_async_channel(callback, request, conn_id, user_data);
+            move |request: Request, connection_id: u32| async move {
+                invoke_channel(callback, request, connection_id, user_data);
             },
         );
     }
@@ -605,7 +621,7 @@ fn router_from_registrations(
 }
 
 // ============================================================
-// Server configuration defaults
+// Default configuration
 // ============================================================
 
 #[unsafe(no_mangle)]
@@ -613,34 +629,26 @@ pub unsafe extern "C" fn mma_server_config_default(output: *mut MMA_ServerConfig
     if output.is_null() {
         return MMA_INVALID_ARGUMENT;
     }
-
-    let framer = FramerConfig::default();
-
     let config = MMA_ServerConfig {
         bind_ip: c"0.0.0.0".as_ptr(),
         port: 8080,
         max_batch: 16,
         max_in_flight: 1024,
-        framer: framer_config_to_c(&framer),
+        framer: framer_config_to_c(&FramerConfig::default()),
         max_connections: 128_000,
         drain_timeout_ms: 2_000,
         shutdown_grace_ms: 10_000,
         request_timeout_ms: 10_000,
-        socket_backoff_us: 1_000,
         write_timeout_ms: 10_000,
+        socket_backoff_us: 1_000,
         tls_config: ptr::null(),
     };
-
-    // SAFETY: output must point to writable storage.
-    unsafe {
-        *output = config;
-    }
-
+    unsafe { *output = config };
     MMA_OK
 }
 
 // ============================================================
-// Server creation
+// Server creation and registration
 // ============================================================
 
 #[unsafe(no_mangle)]
@@ -651,229 +659,141 @@ pub unsafe extern "C" fn mma_server_create(
     if output.is_null() {
         return MMA_INVALID_ARGUMENT;
     }
-
-    unsafe {
-        *output = ptr::null_mut();
-    }
-
+    unsafe { *output = ptr::null_mut() };
     if config.is_null() {
         return MMA_INVALID_ARGUMENT;
     }
-
-    // SAFETY: caller provides an initialized config.
-    let config = unsafe { *config };
-
-    let Some(rust_config) = config_from_c(&config) else {
+    let Some(config) = config_from_c(unsafe { &*config }) else {
         return MMA_INVALID_CONFIG;
     };
-
-    if rust_config.frame_config.validate().is_err() || rust_config.validate().is_err() {
+    if config.frame_config.validate().is_err() || config.validate().is_err() {
         return MMA_INVALID_CONFIG;
     }
-
-    let address = rust_config.address;
 
     let server = MMA_Server {
-        config: rust_config,
-
-        bound_port: address.port(),
-
+        bound_port: config.address.port(),
+        config,
         routes: Vec::new(),
-
         channel_handlers: Vec::new(),
-
         on_channel_connect_handler: None,
-
         on_channel_disconnect_handler: None,
-
         started: false,
-
         stop: CancellationToken::new(),
-
         thread: None,
-
         handle: None,
     };
-
-    unsafe {
-        *output = Box::into_raw(Box::new(server));
-    }
-
+    unsafe { *output = Box::into_raw(Box::new(server)) };
     MMA_OK
 }
-
-// ============================================================
-// Route registration
-// ============================================================
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mma_server_register_route(
     server: *mut MMA_Server,
-
     route: *const u8,
-
     route_len: usize,
-
     callback: MMA_RouteCallback,
-
-    user_data: *mut c_void,
-) -> i32 {
-    if server.is_null() || !valid_slice(route, route_len) {
-        return MMA_INVALID_ARGUMENT;
-    }
-
-    let server = unsafe { &mut *server };
-
-    if server.started {
-        return MMA_SERVER_ALREADY_STARTED;
-    }
-
-    if route_len == 0 || route_len > u8::MAX as usize {
-        return MMA_INVALID_ARGUMENT;
-    }
-
-    let route = match std::str::from_utf8(unsafe { raw_slice(route, route_len) }) {
-        Ok(value) => value,
-
-        Err(_) => {
-            return MMA_INVALID_ARGUMENT;
-        }
-    };
-
-    let Some(callback) = callback else {
-        return MMA_INVALID_ARGUMENT;
-    };
-
-    server.routes.push(RegisteredRoute {
-        route: route.to_owned(),
-
-        callback,
-
-        user_data: user_data as usize,
-    });
-
-    MMA_OK
-}
-
-// ============================================================
-// Channel handler registration
-// ============================================================
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn mma_server_register_channel_handler(
-    server: *mut MMA_Server,
-
-    route: *const u8,
-
-    route_len: usize,
-
-    callback: MMA_ChannelCallback,
-
-    user_data: *mut c_void,
-) -> i32 {
-    if server.is_null() || !valid_slice(route, route_len) {
-        return MMA_INVALID_ARGUMENT;
-    }
-
-    let server = unsafe { &mut *server };
-
-    if server.started {
-        return MMA_SERVER_ALREADY_STARTED;
-    }
-
-    if route_len == 0 || route_len > u8::MAX as usize {
-        return MMA_INVALID_ARGUMENT;
-    }
-
-    let route = match std::str::from_utf8(unsafe { raw_slice(route, route_len) }) {
-        Ok(value) => value,
-
-        Err(_) => {
-            return MMA_INVALID_ARGUMENT;
-        }
-    };
-
-    let Some(callback) = callback else {
-        return MMA_INVALID_ARGUMENT;
-    };
-
-    server.channel_handlers.push(RegisteredChannelHandler {
-        route: route.to_owned(),
-
-        callback,
-
-        user_data: user_data as usize,
-    });
-
-    MMA_OK
-}
-
-// ============================================================
-// Lifecycle registration
-// ============================================================
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn mma_server_register_on_channel_connect_handler(
-    server: *mut MMA_Server,
-
-    callback: MMA_ChannelCallback,
-
     user_data: *mut c_void,
 ) -> i32 {
     if server.is_null() {
         return MMA_INVALID_ARGUMENT;
     }
-
     let server = unsafe { &mut *server };
-
     if server.started {
         return MMA_SERVER_ALREADY_STARTED;
     }
-
+    let route = match parse_route(route, route_len) {
+        Ok(route) => route,
+        Err(error) => return error,
+    };
     let Some(callback) = callback else {
         return MMA_INVALID_ARGUMENT;
     };
-
-    server.on_channel_connect_handler = Some(RegisteredLifecycleHandler {
+    server.routes.push(RegisteredRoute {
+        route,
         callback,
         user_data: user_data as usize,
     });
-
     MMA_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mma_server_register_channel_handler(
+    server: *mut MMA_Server,
+    route: *const u8,
+    route_len: usize,
+    callback: MMA_ChannelCallback,
+    user_data: *mut c_void,
+) -> i32 {
+    if server.is_null() {
+        return MMA_INVALID_ARGUMENT;
+    }
+    let server = unsafe { &mut *server };
+    if server.started {
+        return MMA_SERVER_ALREADY_STARTED;
+    }
+    let route = match parse_route(route, route_len) {
+        Ok(route) => route,
+        Err(error) => return error,
+    };
+    let Some(callback) = callback else {
+        return MMA_INVALID_ARGUMENT;
+    };
+    server.channel_handlers.push(RegisteredChannelHandler {
+        route,
+        callback,
+        user_data: user_data as usize,
+    });
+    MMA_OK
+}
+
+unsafe fn register_lifecycle(
+    server: *mut MMA_Server,
+    callback: MMA_ChannelCallback,
+    user_data: *mut c_void,
+    on_connect: bool,
+) -> i32 {
+    if server.is_null() {
+        return MMA_INVALID_ARGUMENT;
+    }
+    let server = unsafe { &mut *server };
+    if server.started {
+        return MMA_SERVER_ALREADY_STARTED;
+    }
+    let Some(callback) = callback else {
+        return MMA_INVALID_ARGUMENT;
+    };
+    let registered = RegisteredLifecycleHandler {
+        callback,
+        user_data: user_data as usize,
+    };
+    if on_connect {
+        server.on_channel_connect_handler = Some(registered);
+    } else {
+        server.on_channel_disconnect_handler = Some(registered);
+    }
+    MMA_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mma_server_register_on_channel_connect_handler(
+    server: *mut MMA_Server,
+    callback: MMA_ChannelCallback,
+    user_data: *mut c_void,
+) -> i32 {
+    unsafe { register_lifecycle(server, callback, user_data, true) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mma_server_register_on_channel_disconnect_handler(
     server: *mut MMA_Server,
-
     callback: MMA_ChannelCallback,
-
     user_data: *mut c_void,
 ) -> i32 {
-    if server.is_null() {
-        return MMA_INVALID_ARGUMENT;
-    }
-
-    let server = unsafe { &mut *server };
-
-    if server.started {
-        return MMA_SERVER_ALREADY_STARTED;
-    }
-
-    let Some(callback) = callback else {
-        return MMA_INVALID_ARGUMENT;
-    };
-
-    server.on_channel_disconnect_handler = Some(RegisteredLifecycleHandler {
-        callback,
-        user_data: user_data as usize,
-    });
-
-    MMA_OK
+    unsafe { register_lifecycle(server, callback, user_data, false) }
 }
 
 // ============================================================
-// Server start
+// Server startup
 // ============================================================
 
 #[unsafe(no_mangle)]
@@ -881,14 +801,10 @@ pub unsafe extern "C" fn mma_server_start(server: *mut MMA_Server) -> i32 {
     if server.is_null() {
         return MMA_INVALID_ARGUMENT;
     }
-
     let server = unsafe { &mut *server };
-
     if server.started {
         return MMA_SERVER_ALREADY_STARTED;
     }
-
-    let config = server.config.clone();
 
     let router = match router_from_registrations(
         &server.routes,
@@ -897,27 +813,17 @@ pub unsafe extern "C" fn mma_server_start(server: *mut MMA_Server) -> i32 {
         server.on_channel_disconnect_handler.as_ref(),
     ) {
         Ok(router) => router,
-
         Err(error) => {
             eprintln!("MMA router initialization failed: {error}");
-
             return MMA_SERVER_ERROR;
         }
     };
 
+    let config = server.config.clone();
     let stop = server.stop.clone();
-
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(SocketAddr, ServerHandle), String>>(1);
-    // Do not let the runtime accept requests until the caller has published
-    // the JoinHandle and server state. Otherwise a very fast client could
-    // invoke a callback while mma_server_start() still appears unstarted.
     let (run_tx, run_rx) = mpsc::sync_channel::<()>(0);
 
-    /*
-     * One dedicated OS thread owns the Tokio runtime.
-     *
-     * No blocking C callbacks are executed on this thread.
-     */
     let thread = match thread::Builder::new()
         .name("mma-runtime".to_owned())
         .spawn(move || {
@@ -926,11 +832,9 @@ pub unsafe extern "C" fn mma_server_start(server: *mut MMA_Server) -> i32 {
                 .build()
             {
                 Ok(runtime) => runtime,
-
                 Err(error) => {
                     let _ =
                         ready_tx.send(Err(format!("Tokio runtime initialization failed: {error}")));
-
                     return;
                 }
             };
@@ -938,58 +842,42 @@ pub unsafe extern "C" fn mma_server_start(server: *mut MMA_Server) -> i32 {
             runtime.block_on(async move {
                 let listener = match tokio::net::TcpListener::bind(config.address).await {
                     Ok(listener) => listener,
-
                     Err(error) => {
                         let _ = ready_tx.send(Err(format!("TCP bind failed: {error}")));
-
                         return;
                     }
                 };
-
                 let local_addr = match listener.local_addr() {
-                    Ok(addr) => addr,
-
+                    Ok(address) => address,
                     Err(error) => {
                         let _ =
                             ready_tx.send(Err(format!("Cannot obtain listener address: {error}")));
-
                         return;
                     }
                 };
-
                 let mut running_server = match Server::from_listener(config, listener) {
                     Ok(server) => server,
-
                     Err(error) => {
                         let _ =
                             ready_tx.send(Err(format!("Server initialization failed: {error}")));
-
                         return;
                     }
                 };
-
                 let handle = running_server.handle();
-
                 if ready_tx.send(Ok((local_addr, handle))).is_err() {
                     return;
                 }
-
-                // The caller first stores the thread/handle and marks the
-                // server started, then releases this gate.
                 if run_rx.recv().is_err() {
                     return;
                 }
-
                 if let Err(error) = running_server.run_until(router, stop.cancelled()).await {
                     eprintln!("MMA server stopped after an error: {error}");
                 }
             });
         }) {
         Ok(thread) => thread,
-
         Err(error) => {
             eprintln!("Failed to create MMA runtime thread: {error}");
-
             return MMA_SERVER_ERROR;
         }
     };
@@ -1000,7 +888,6 @@ pub unsafe extern "C" fn mma_server_start(server: *mut MMA_Server) -> i32 {
             server.handle = Some(handle);
             server.thread = Some(thread);
             server.started = true;
-
             if run_tx.send(()).is_err() {
                 server.started = false;
                 server.handle = None;
@@ -1009,361 +896,55 @@ pub unsafe extern "C" fn mma_server_start(server: *mut MMA_Server) -> i32 {
                 }
                 return MMA_SERVER_ERROR;
             }
-
             MMA_OK
         }
-
         Ok(Err(error)) => {
             eprintln!("MMA server startup failed: {error}");
-
             let _ = thread.join();
-
             MMA_SERVER_ERROR
         }
-
         Err(error) => {
             eprintln!("MMA startup handshake failed: {error}");
-
             let _ = thread.join();
-
             MMA_SERVER_ERROR
         }
     }
 }
 
 // ============================================================
-// Async request refcount
-// ============================================================
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn mma_request_retain(request: *mut MMA_Request) -> i32 {
-    if request.is_null() {
-        return MMA_INVALID_ARGUMENT;
-    }
-
-    /*
-     * The callback currently holds at least one Arc reference,
-     * so increment_strong_count is valid during the callback.
-     */
-    unsafe {
-        Arc::increment_strong_count(request.cast::<RequestState>());
-    }
-
-    MMA_OK
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn mma_request_release(request: *mut MMA_Request) {
-    if !request.is_null() {
-        /*
-         * Must be called exactly once for every successful retain().
-         */
-        unsafe {
-            Arc::decrement_strong_count(request.cast::<RequestState>());
-        }
-    }
-}
-
-// ============================================================
-// Async request information
-// ============================================================
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn mma_request_get_info(
-    request: *const MMA_Request,
-
-    output: *mut MMA_RequestInfo,
-) -> i32 {
-    if request.is_null() || output.is_null() {
-        return MMA_INVALID_ARGUMENT;
-    }
-
-    let Some(state) = (unsafe { request_state(request) }) else {
-        return MMA_INVALID_ARGUMENT;
-    };
-
-    let req = &state.request;
-
-    let info = MMA_RequestInfo {
-        route: req.route.as_ptr(),
-        route_len: req.route.len(),
-
-        opcode: req.headers.opcode as u8,
-        version: req.headers.version,
-
-        request_id: req.headers.req_id,
-
-        payload: req.payload.as_ptr(),
-        payload_len: req.payload.len(),
-    };
-
-    unsafe {
-        *output = info;
-    }
-
-    MMA_OK
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn mma_request_option_count(
-    request: *const MMA_Request,
-
-    output: *mut usize,
-) -> i32 {
-    if request.is_null() || output.is_null() {
-        return MMA_INVALID_ARGUMENT;
-    }
-
-    let Some(state) = (unsafe { request_state(request) }) else {
-        return MMA_INVALID_ARGUMENT;
-    };
-
-    unsafe {
-        *output = state.request.options.len();
-    }
-
-    MMA_OK
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn mma_request_option_at(
-    request: *const MMA_Request,
-
-    index: usize,
-
-    key: *mut *const u8,
-    key_len: *mut usize,
-
-    value: *mut *const u8,
-    value_len: *mut usize,
-) -> i32 {
-    if request.is_null()
-        || key.is_null()
-        || key_len.is_null()
-        || value.is_null()
-        || value_len.is_null()
-    {
-        return MMA_INVALID_ARGUMENT;
-    }
-
-    let Some(state) = (unsafe { request_state(request) }) else {
-        return MMA_INVALID_ARGUMENT;
-    };
-
-    let Some((option_key, option_value)) = state.request.options.get(index) else {
-        return MMA_INVALID_ARGUMENT;
-    };
-
-    unsafe {
-        *key = option_key.as_ptr();
-        *key_len = option_key.len();
-
-        *value = option_value.as_ptr();
-        *value_len = option_value.len();
-    }
-
-    MMA_OK
-}
-
-// ============================================================
-// Request cancellation
-// ============================================================
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn mma_request_is_cancelled(
-    request: *const MMA_Request,
-
-    output: *mut u8,
-) -> i32 {
-    if request.is_null() || output.is_null() {
-        return MMA_INVALID_ARGUMENT;
-    }
-
-    let Some(state) = (unsafe { request_state(request) }) else {
-        return MMA_INVALID_ARGUMENT;
-    };
-
-    unsafe {
-        *output = u8::from(state.cancellation.is_cancelled());
-    }
-
-    MMA_OK
-}
-
-// ============================================================
-// Request completion
+// Route completion
 // ============================================================
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mma_request_complete(
-    request: *mut MMA_Request,
-
-    response: *mut MMA_Response,
+    token: *mut MMA_CompletionToken,
+    response: *const MMA_ResponseInfo,
 ) -> i32 {
-    if request.is_null() || response.is_null() {
+    if token.is_null() || response.is_null() {
         return MMA_INVALID_ARGUMENT;
     }
-
-    let Some(state) = (unsafe { request_state(request) }) else {
-        return MMA_INVALID_ARGUMENT;
-    };
-
-    if !state.expects_response {
-        return MMA_INVALID_ARGUMENT;
+    // Check pointer identity before dereferencing it. This rejects calls from
+    // another goroutine/thread, from a channel callback, or after route return.
+    if !is_active_completion_token(token) {
+        return MMA_CALLBACK_CONTEXT;
     }
-
-    let expected_req_id = state.request.headers.req_id;
-    let actual_req_id = unsafe { (*response).inner.headers.req_id };
-    if actual_req_id != expected_req_id {
-        return MMA_INVALID_ARGUMENT; // response ownership remains with caller
-    }
-
-    /*
-     * Taking the sender is the single-completion operation.
-     * Mutex guarantees that two concurrent completion attempts
-     * cannot both obtain the sender.
-     */
-    let sender = {
-        let mut guard = state
-            .response_tx
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        guard.take()
-    };
-
-    let Some(sender) = sender else {
-        /*
-         * The request was already completed.
-         * For a valid route request, response ownership is consumed.
-         */
-        unsafe {
-            drop(Box::from_raw(response));
-        }
-
+    // SAFETY: the exact token is currently installed by invoke_route().
+    let state = unsafe { &*token.cast::<RequestCompletionState>() };
+    if state.completed.get() {
         return MMA_REQUEST_ALREADY_COMPLETED;
+    }
+    let response_info = unsafe { &*response };
+    let built = match response_from_info(
+        state.request.headers.req_id,
+        response_info,
+        Some(&state.request.payload),
+    ) {
+        Ok(response) => response,
+        Err(status) => return status,
     };
-
-    /*
-     * Consume the C response handle.
-     */
-    let response = unsafe { Box::from_raw(response) };
-
-    match sender.send(response) {
-        Ok(()) => MMA_OK,
-
-        /*
-         * The receiver was dropped, usually because the request
-         * timed out or was cancelled during shutdown.
-         *
-         * The returned Box is intentionally dropped here.
-         */
-        Err(_response) => MMA_REQUEST_CANCELLED,
-    }
-}
-
-// ============================================================
-// Response construction
-// ============================================================
-
-#[unsafe(no_mangle)]
-pub extern "C" fn mma_response_new(request_id: u32) -> *mut MMA_Response {
-    let response = MMA_Response {
-        inner: Response::new(request_id),
-    };
-
-    Box::into_raw(Box::new(response))
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn mma_response_set_status(response: *mut MMA_Response, opcode: u8) -> i32 {
-    if response.is_null() {
-        return MMA_INVALID_ARGUMENT;
-    }
-
-    let Some(opcode) = ResponseOpcode::from_number(opcode) else {
-        return MMA_INVALID_ARGUMENT;
-    };
-
-    let response = unsafe { &mut *response };
-
-    response.inner.headers.opcode = opcode;
-
+    unsafe { *state.response.get() = Some(built) };
+    state.completed.set(true);
     MMA_OK
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn mma_response_set_payload(
-    response: *mut MMA_Response,
-
-    data: *const u8,
-    data_len: usize,
-) -> i32 {
-    if response.is_null() || !valid_slice(data, data_len) {
-        return MMA_INVALID_ARGUMENT;
-    }
-
-    let payload = unsafe { raw_slice(data, data_len) };
-
-    let response = unsafe { &mut *response };
-
-    /*
-     * This API copies C memory into Bytes.
-     *
-     * A separate ownership-transfer buffer API can be added
-     * later without changing the async completion mechanism.
-     */
-    response.inner.payload = Bytes::copy_from_slice(payload);
-
-    MMA_OK
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn mma_response_add_option(
-    response: *mut MMA_Response,
-
-    key: *const u8,
-    key_len: usize,
-
-    value: *const u8,
-    value_len: usize,
-) -> i32 {
-    if response.is_null()
-        || !valid_slice(key, key_len)
-        || !valid_slice(value, value_len)
-        || key_len == 0
-        || value_len == 0
-        || key_len > u16::MAX as usize
-        || value_len > u16::MAX as usize
-    {
-        return MMA_INVALID_ARGUMENT;
-    }
-
-    let response = unsafe { &mut *response };
-
-    if response.inner.options.len() >= u8::MAX as usize {
-        return MMA_INVALID_ARGUMENT;
-    }
-
-    let key = unsafe { raw_slice(key, key_len) };
-
-    let value = unsafe { raw_slice(value, value_len) };
-
-    response
-        .inner
-        .options
-        .push((Bytes::copy_from_slice(key), Bytes::copy_from_slice(value)));
-
-    MMA_OK
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn mma_response_destroy(response: *mut MMA_Response) {
-    if !response.is_null() {
-        unsafe {
-            drop(Box::from_raw(response));
-        }
-    }
 }
 
 // ============================================================
@@ -1373,80 +954,51 @@ pub unsafe extern "C" fn mma_response_destroy(response: *mut MMA_Response) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mma_server_get_handle(
     server: *const MMA_Server,
-
     output: *mut *mut MMA_ServerHandle,
 ) -> i32 {
     if server.is_null() || output.is_null() {
         return MMA_INVALID_ARGUMENT;
     }
-
-    unsafe {
-        *output = ptr::null_mut();
-    }
-
+    unsafe { *output = ptr::null_mut() };
     let server = unsafe { &*server };
-
-    if !server.started {
+    if !server.started || server.thread.as_ref().is_none_or(JoinHandle::is_finished) {
         return MMA_SERVER_ERROR;
     }
-
-    let Some(thread) = server.thread.as_ref() else {
-        return MMA_SERVER_ERROR;
-    };
-
-    if thread.is_finished() {
-        return MMA_SERVER_ERROR;
-    }
-
     let Some(handle) = server.handle.as_ref() else {
         return MMA_SERVER_ERROR;
     };
-
-    let handle = Box::new(MMA_ServerHandle {
+    let boxed = Box::new(MMA_ServerHandle {
         inner: handle.clone(),
     });
-
-    unsafe {
-        *output = Box::into_raw(handle);
-    }
-
+    unsafe { *output = Box::into_raw(boxed) };
     MMA_OK
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mma_server_handle_destroy(handle: *mut MMA_ServerHandle) {
     if !handle.is_null() {
-        unsafe {
-            drop(Box::from_raw(handle));
-        }
+        unsafe { drop(Box::from_raw(handle)) };
     }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mma_server_handle_send_to_channel(
     handle: *const MMA_ServerHandle,
-
     conn_id: u32,
-
-    message: *const MMA_Response,
+    request_id: u32,
+    message: *const MMA_ResponseInfo,
 ) -> i32 {
     if handle.is_null() || message.is_null() {
         return MMA_INVALID_ARGUMENT;
     }
-
     let handle = unsafe { &*handle };
-
-    let message = unsafe { &*message };
-
-    /*
-     * Bytes are reference-counted.
-     * The Response clone only clones its owning containers.
-     */
-    let message = message.inner.clone();
-
+    let message_info = unsafe { &*message };
+    let message = match response_from_info(request_id, message_info, None) {
+        Ok(response) => response,
+        Err(status) => return status,
+    };
     match handle.inner.try_send_to_channel(conn_id, message) {
         Ok(()) => MMA_OK,
-
         Err(_) => MMA_SERVER_ERROR,
     }
 }
@@ -1454,38 +1006,29 @@ pub unsafe extern "C" fn mma_server_handle_send_to_channel(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mma_server_handle_change_config(
     handle: *const MMA_ServerHandle,
-
     config: *const MMA_ServerConfig,
 ) -> i32 {
     if handle.is_null() || config.is_null() {
         return MMA_INVALID_ARGUMENT;
     }
-
     let handle = unsafe { &*handle };
-
-    let config = unsafe { &*config };
-
-    let Some(config) = config_from_c(config) else {
+    let Some(config) = config_from_c(unsafe { &*config }) else {
         return MMA_INVALID_CONFIG;
     };
-
     if config.frame_config.validate().is_err() || config.validate().is_err() {
         return MMA_INVALID_CONFIG;
     }
-
     match handle.inner.change_config(config) {
         Ok(()) => MMA_OK,
-
         Err(error) => {
             eprintln!("MMA config update failed: {error}");
-
             MMA_SERVER_ERROR
         }
     }
 }
 
 // ============================================================
-// Local server port
+// Local port and shutdown
 // ============================================================
 
 #[unsafe(no_mangle)]
@@ -1493,75 +1036,81 @@ pub unsafe extern "C" fn mma_server_local_port(server: *const MMA_Server, port: 
     if server.is_null() || port.is_null() {
         return MMA_INVALID_ARGUMENT;
     }
-
-    unsafe {
-        *port = (*server).bound_port;
-    }
-
+    unsafe { *port = (*server).bound_port };
     MMA_OK
 }
-
-// ============================================================
-// Stop / destroy
-// ============================================================
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mma_server_stop(server: *mut MMA_Server) -> i32 {
     if server.is_null() {
         return MMA_INVALID_ARGUMENT;
     }
-
     let server = unsafe { &mut *server };
-
-    // Stop-before-start is intentionally a no-op. Cancelling the token here
-    // would make a later successful start return immediately from run_until().
     let Some(thread_ref) = server.thread.as_ref() else {
         return MMA_OK;
     };
-
-    // A synchronous join from a callback running on the runtime thread would
-    // self-deadlock. In this case request shutdown and let an external caller
-    // perform the eventual join (or destroy the server) after the callback
-    // returns.
-    let called_from_runtime_thread = thread_ref.thread().id() == thread::current().id();
-    if in_native_callback() || called_from_runtime_thread {
+    if in_native_callback() || thread_ref.thread().id() == thread::current().id() {
         server.stop.cancel();
-        return MMA_OK;
+        return MMA_CALLBACK_CONTEXT;
     }
-
     server.stop.cancel();
     let Some(thread) = server.thread.take() else {
         return MMA_OK;
     };
-    let join_result = thread.join();
+    let result = thread.join();
     server.handle = None;
-
-    if join_result.is_err() {
+    if result.is_err() {
         return MMA_SERVER_ERROR;
     }
+    MMA_OK
+}
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mma_server_destroy_checked(server: *mut MMA_Server) -> i32 {
+    if server.is_null() {
+        return MMA_INVALID_ARGUMENT;
+    }
+    if in_native_callback() {
+        unsafe { (*server).stop.cancel() };
+        return MMA_CALLBACK_CONTEXT;
+    }
+    let status = unsafe { mma_server_stop(server) };
+    if status != MMA_OK {
+        return status;
+    }
+    unsafe { drop(Box::from_raw(server)) };
     MMA_OK
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mma_server_destroy(server: *mut MMA_Server) {
-    if server.is_null() {
-        return;
+    if !server.is_null() {
+        let _ = unsafe { mma_server_destroy_checked(server) };
+    }
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+mod abi_layout_tests {
+    use super::*;
+    use std::mem::{offset_of, size_of};
+
+    #[test]
+    fn c_abi_struct_sizes_match_header() {
+        assert_eq!(size_of::<MMA_BigBytesConfig>(), 3);
+        assert_eq!(size_of::<MMA_FramerConfig>(), 16);
+        assert_eq!(size_of::<MMA_TLSConfig>(), 24);
+        assert_eq!(size_of::<MMA_OptionInfo>(), 32);
+        assert_eq!(size_of::<MMA_RequestInfo>(), 56);
+        assert_eq!(size_of::<MMA_ResponseInfo>(), 40);
+        assert_eq!(size_of::<MMA_ServerConfig>(), 88);
     }
 
-    // Destroying the server from a callback cannot synchronously join the
-    // runtime, and freeing MMA_Server here would prevent a later external
-    // caller from joining it. Treat this as a shutdown request and leave the
-    // object allocated; the caller must destroy it later from outside a
-    // native callback.
-    if in_native_callback() {
-        unsafe { (*server).stop.cancel() };
-        eprintln!("MMA: mma_server_destroy must be called outside native callbacks");
-        return;
-    }
-
-    let _ = unsafe { mma_server_stop(server) };
-    unsafe {
-        drop(Box::from_raw(server));
+    #[test]
+    fn c_abi_struct_offsets_match_header() {
+        assert_eq!(offset_of!(MMA_RequestInfo, request_id), 20);
+        assert_eq!(offset_of!(MMA_RequestInfo, payload), 24);
+        assert_eq!(offset_of!(MMA_RequestInfo, options), 40);
+        assert_eq!(offset_of!(MMA_ResponseInfo, options), 24);
+        assert_eq!(offset_of!(MMA_ServerConfig, tls_config), 80);
     }
 }

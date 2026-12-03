@@ -45,12 +45,31 @@ type nativeServerConfig struct {
 	tlsConfig        unsafe.Pointer
 }
 
+// Request/response descriptors passed by the unified C ABI. Keep these exact
+// field orders and offsets synchronized with include/mma.h.
+type nativeOptionInfo struct {
+	keyPointer   unsafe.Pointer
+	keyLength    uintptr
+	valuePointer unsafe.Pointer
+	valueLength  uintptr
+}
+
 type nativeRequestInfo struct {
-	route      unsafe.Pointer
-	routeLen   uintptr
-	opcode     uint8
-	version    uint8
-	requestID  uint32
-	payload    unsafe.Pointer
-	payloadLen uintptr
+	route        unsafe.Pointer
+	routeLen     uintptr
+	opcode       uint8
+	version      uint8
+	requestID    uint32
+	payload      unsafe.Pointer
+	payloadLen   uintptr
+	options      unsafe.Pointer
+	optionsCount uintptr
+}
+
+type nativeResponseInfo struct {
+	opcode       uint8
+	payload      unsafe.Pointer
+	payloadLen   uintptr
+	options      unsafe.Pointer
+	optionsCount uintptr
 }
