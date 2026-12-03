@@ -2,15 +2,68 @@
 
 **English** · [Русский](CHANGELOG.ru.md)
 
-All notable changes to MMA are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follow [Semantic Versioning](https://semver.org/); before `1.0.0` a breaking change raises the minor version.
+All notable changes to MMA are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follow [Semantic Versioning](https://semver.org/); before `1.0.0`, a breaking API change increments the minor version.
 
-Every entry states its impact on the three compatibility surfaces separately (see [README §9](README.md#9-compatibility-and-versioning)):
+Every entry states its impact on the compatibility surfaces separately:
 
 | Mark | Surface | Meaning |
 |---|---|---|
-| **Wire** | frame layout and `MMA_VERSION` | bytes on the connection |
-| **Rust** | the `MMA` crate (`rlib`) | public items of `src/` |
-| **ABI** | `libMMA` + `include/mma.h` | exported symbols, struct layouts, callback contracts |
+| **Wire** | `MMA_VERSION` and frame semantics | Bytes and semantics shared by peers |
+| **Rust** | Rust crate public API | Public Rust types and functions |
+| **ABI** | `libMMA` and `include/mma.h` | Native symbols, layouts, callbacks and ownership |
+| **Go** | `github.com/Edestuss0/MMA/go` | Public Go API and Go/native contract |
+| **CI** | Build and release workflow | Tests, native packages and GitHub Release publishing |
+
+## [0.2.1] - [0.3.0]
+
+### Added
+
+- **Unified native request descriptor.** Added `MMA_OptionInfo`, a single `MMA_RequestInfo` and `MMA_ResponseInfo`. Route, channel and lifecycle callbacks now share one request representation; there is no separate legacy request object and no `Fast` request type. *ABI*
+- **Runtime ABI version query.** Added `MMA_ABI_VERSION` and `mma_abi_version()`. The current ABI reports version `3`; the Go loader checks this before binding the rest of the native symbols. *ABI / Go*
+- **Callback-scoped route completion.** Added opaque `MMA_CompletionToken` and `mma_request_complete(token, response)`. A route callback submits its response synchronously before returning. *ABI*
+- **Unified Go `RequestInfo`.** The Go package exposes a single request type with `Route`, `Payload []byte` and `Options`; `Clone()` creates owned data for use after a callback. *Go*
+- **Go response builder optimisations.** Added reusable callback storage, inline payload and option descriptor storage, overflow reuse and pointer-identity detection for ECHO payloads. *Go / performance*
+- **Go async channel helpers.** Added async channel and lifecycle registration methods that clone request data before dispatching the callback on a goroutine. *Go*
+- **Protocol test suite.** Added dedicated framing encode/decode tests under `tests/protocol/`; added `rand` as a development dependency for tests. *Rust / tests*
+
+### Changed
+
+- **C ABI 2 → ABI 3 — breaking.** Removed the retained `MMA_Request` API, `mma_request_retain/release`, request getters, opaque `MMA_Response`, response allocation/setter functions and the old completion-after-callback model. Replaced them with borrowed request/response descriptors and a callback-scoped completion token. *ABI*
+- **One callback family replaces the split API.** Removed the old `Fast`/V2 exports and legacy callback registration paths. There is now one `MMA_RouteCallback`, one `MMA_ChannelCallback` and one request descriptor. *ABI*
+- **Borrowed memory contract.** Request descriptor fields and all pointers reachable from them are valid only until the callback returns. `MMA_CompletionToken` is valid only in the route callback and thread that received it. It cannot be retained or used asynchronously. *ABI / Go*
+- **Route completion is synchronous.** A route callback must call `mma_request_complete()` exactly once before returning. Long-running work cannot retain the token or defer completion. Channel/lifecycle callbacks remain notifications and do not produce route responses. *ABI / behaviour*
+- **Response ownership and copy reduction.** Response buffers are copied during completion except when the payload pointer and length exactly match the original request payload; in that ECHO case the Rust side shares the original `Bytes` allocation. *ABI / performance*
+- **Go callback model.** Synchronous route/channel callbacks execute directly on Tokio workers and must be short and non-blocking. `RequestInfo.Clone()` is required before retaining request data. Async channel/lifecycle helpers clone first and start a goroutine per callback; they are not a bounded worker pool. *Go / behaviour*
+- **Go native loader.** The loader now requires ABI 3, resolves `mma_abi_version` first and rejects mismatched native libraries before attempting to bind other symbols. It can download/cache a versioned native release and verifies its SHA-256 checksum; `MMA_NATIVE_DIR` selects a local library. *Go*
+- **Configuration.** Added `write_timeout` and `socket_backoff`; validation rejects zero timeout values and socket backoff greater than one second. `FramerConfig` rejects a zero `max_message_length`. *Rust / C ABI / Go*
+- **Rust defaults.** `Config::default().max_connections` changed from `128_000` to `1_024`. The C ABI defaults remain independent: `max_connections=128_000`, `max_batch=16`, `max_in_flight=1_024`. *Rust / ABI*
+- **Dynamic configuration restrictions.** Runtime updates now reject changes to bind address, connection/in-flight limits, batch size, drain/shutdown/write timeouts, socket backoff and TLS settings. Framing configuration and request timeout remain dynamically configurable. *Rust / ABI / Go*
+- **Channel registration.** Channel ID `0` is reserved for broadcast and cannot be registered as a connection. Duplicate channel IDs are rejected rather than replacing an existing sender. *Rust / behaviour*
+- **Route lookup.** Router keys now use `Bytes` rather than allocated `String` keys. *Rust / performance*
+- **Network code organisation.** Split per-connection state/lifecycle handling into `network/context.rs`, request state dispatch into `network/handling.rs`, and writer/status helpers into `network/utils.rs`. *Rust / internal*
+- **Framer encoding.** Encoder reserves an estimated buffer capacity, extends the header area before writing fields and uses a cached configuration; encode/decode tests were expanded. *Rust / performance and tests*
+- **CI/release workflow.** Added Go tests and vet, native Go integration tests on Linux and Windows, C++ header checks, and four-target native release packaging with SHA-256 assets. *CI*
+
+### Fixed
+
+- Per-connection state transitions are handled in a dedicated connection context and serialized so fresh-state decisions cannot race each other. *Rust / behaviour*
+- Channel registration is rolled back when channel-connect setup or its hook fails/panics. *Rust / behaviour*
+- Channel queues unregister when the connection closes; duplicate channel IDs no longer overwrite an existing channel. *Rust / behaviour*
+- Response writer now applies the configured `write_timeout`; accept errors use the configured socket backoff. *Rust / behaviour*
+- Route and channel handler panics are contained by the request handling path and converted to internal-error behaviour where applicable. *Rust / behaviour*
+
+### Migration notes
+
+- Rebuild all C/C++ consumers with the ABI 3 `include/mma.h` and link them with the matching native library. Do not mix ABI 2 headers/libraries with ABI 3 bindings.
+- Replace `MMA_Request *` plus `mma_request_get_info`/`retain`/`release` with the callback-scoped `const MMA_RequestInfo *` descriptor.
+- Replace `MMA_Response *` construction (`mma_response_new`, setters, destroy) with a stack-owned `MMA_ResponseInfo` descriptor passed to `mma_request_complete`.
+- Ensure every route callback calls `mma_request_complete` before returning. Do not retain or hand `MMA_CompletionToken` to another thread.
+- In Go, use `RequestInfo`; call `Clone()` before retaining data or handing it to a goroutine. Do not use ABI 2 native binaries with the current Go package.
+- Keep `MMA_VERSION` at `1` when only the native ABI changes; it identifies the wire protocol, not the FFI contract.
+
+## [0.2.1] - 2026-11-14
+
+Tag `v0.2.1` is the last published release before the ABI 3 migration.
 
 ### Added
 
@@ -32,7 +85,6 @@ Every entry states its impact on the three compatibility surfaces separately (se
 
 ### Fixed
 
-
 - Corrected the TLS example's `tls_handshake_timeout` value to milliseconds (`10000` = 10 seconds).
 - C examples ignore `SIGPIPE` on POSIX systems before serving connections, so a peer closing during a write does not terminate the example host process.
 - Removed the unused `AHashSet` import from the Framer.
@@ -46,17 +98,10 @@ Every entry states its impact on the three compatibility surfaces separately (se
 - Use `mma_request_retain` before handing a request to another thread or executor; pair every successful retain with exactly one release.
 - `mma_server_get_handle` is valid only after `mma_server_start` succeeds. Destroy the returned handle before destroying the server.
 
-### Remaining limitations
 
-- A synchronous C callback cannot be interrupted. If it blocks, it delays the Tokio worker currently executing it and may delay server shutdown.
-- The C ABI has no runtime ABI-version query or structured last-error string; check return codes and stderr diagnostics.
-- The user disconnect hook is not invoked for a peer that disappears without sending the explicit `CHANNEL_DISCONNECT` frame.
-- `send_to_channel(0, ..)` uses a non-waiting per-channel queue path from the C handle API but reports an error if a broadcast is only partially accepted; it does not provide durable delivery or retry semantics.
-- The `Cargo.toml` package version remains `0.1.0` in this source snapshot, while the Git tags reach `v0.1.4`. Update the crate version deliberately when preparing the next release.
+## [0.1.4] - 2026-11-07
 
-## [0.1.4] - 0.1.5
-
-Tag `v0.1.4` (commit `b6b8579`). Changes since `v0.1.3` (commit `95a5abb`). `MMA_VERSION` stays `1`; `Cargo.toml` still says `0.1.0`.
+Tag `v0.1.4` (commit `b6b8579`). Changes since `v0.1.3` (commit `95a5abb`). `MMA_VERSION` stays `1`.
 
 ### Changed
 
@@ -87,7 +132,7 @@ Tag `v0.1.4` (commit `b6b8579`). Changes since `v0.1.3` (commit `95a5abb`). `MMA
 
 ## [0.1.3] - 2026-11-02
 
-Tag `v0.1.3` (commit `95a5abb`). Changes since commit `432905c` ("added README"). `Cargo.toml` still says `0.1.0` although the tags go up to `v0.1.3`, and `MMA_VERSION` is still `1`.
+Tag `v0.1.3` (commit `95a5abb`). Changes since commit `432905c` ("added README"). `MMA_VERSION` is still `1`.
 
 ### Added
 
@@ -105,8 +150,8 @@ Tag `v0.1.3` (commit `95a5abb`). Changes since commit `432905c` ("added README")
 
 - **Wire — request semantics (not the frame layout):**
   - A `ChannelConnect` request must now carry the route `CHANNEL_CONNECT` (case-insensitive). Any other route gets `BadRequest` with the payload `"Route must be doesn't match by opcode"` and the connection stays `Fresh`. Clients that sent an arbitrary route must be updated.
-  - A `ChannelMessage` with the route `CHANNEL_DISCONNECT` in `Channel` state runs the disconnect hook and then closes the connection (after the in-flight work drains). In `Fresh` state it gets `BadRequest` ("Channel not connected").
-  - `MMA_VERSION` was **not** bumped. Decision for the maintainer: bump it to `2`, or accept the change within `1` and document it (done in README §5.5 and §9).
+  - A `ChannelMessage` with the route `CHANNEL_DISCONNECT` in `Channel` state runs the disconnect hook and then closes the connection (after the in-flight work drains). In `Fresh` state it gets `BadRequest` (`"Channel not connected"`).
+  - `MMA_VERSION` was **not** bumped. The reserved-route semantic change was kept in wire version `1` and documented in the README.
 - **ABI — callback execution model (behaviour, not signatures):** C callbacks (routes, channel handlers, hooks) now run on Tokio's blocking thread pool instead of async worker threads. At most `min(max_in_flight, 128)` run at once; the rest wait for a slot, and the wait counts against `request_timeout`. A callback that outlives `request_timeout` still holds its slot, and `mma_server_stop` waits for running callbacks, so it can exceed `shutdown_grace`. Callbacks that assumed a particular thread, or that were sensitive to the previous parallelism, must be reviewed. *ABI*
 - **ABI — callback argument views:** the `MMA_Request` view for channel callbacks and hooks is built from the request itself (its real route string); for ordinary routes the content is unchanged. A non-`MMA_OK` return from a channel callback or hook is logged to stderr; it is still not sent to the client. *ABI*
 - **ABI — argument checks:** `valid_slice` now also rejects lengths above `isize::MAX`; the router initialisation error is printed to stderr before `mma_server_start` returns `MMA_SERVER_ERROR`. *ABI*
@@ -117,7 +162,7 @@ Tag `v0.1.3` (commit `95a5abb`). Changes since commit `432905c` ("added README")
 
 - A synchronous C callback no longer blocks a Tokio async worker (see *Changed → ABI*). This removes the main starvation risk named in the previous README ("callbacks run on worker threads").
 
-
-[Unreleased]: https://github.com/Edestuss0/MMA-Network-protocol/compare/v0.1.4...HEAD
-[0.1.4]: https://github.com/Edestuss0/MMA-Network-protocol/compare/v0.1.3...v0.1.4
-[0.1.3]: https://github.com/Edestuss0/MMA-Network-protocol/compare/432905c...v0.1.3
+[0.3.0]: https://github.com/Edestuss0/MMA/compare/v0.2.1...v0.3.0
+[0.2.1]: https://github.com/Edestuss0/MMA/compare/v0.1.4...v0.2.1
+[0.1.4]: https://github.com/Edestuss0/MMA/compare/v0.1.3...v0.1.4
+[0.1.3]: https://github.com/Edestuss0/MMA/compare/432905c...v0.1.3

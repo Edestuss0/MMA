@@ -21,7 +21,10 @@ async fn main() {
         tls_handshake_timeout: Duration::from_secs(10),
     });
 
-    let config = Config::default();
+    let config = Config{
+        tls_config: Some((*tls_config).clone()),
+        ..Default::default()
+    };
 
     let mut router = Router::new();
 
