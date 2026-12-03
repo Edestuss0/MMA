@@ -8,7 +8,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 #[tokio::main]
 async fn main() {
-    let config = Config {   
+    let config = Config {
         address: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8080),
         frame_config: FramerConfig {
             opcode_pos: 1,
@@ -159,7 +159,11 @@ async fn pow(req: Request, mut res: Response) -> Response {
         res.payload = Bytes::from("Invalid payload");
         return res;
     };
-    let pow = req.get_option_str("pow").unwrap_or("2").parse::<u32>().unwrap_or(2);
+    let pow = req
+        .get_option_str("pow")
+        .unwrap_or("2")
+        .parse::<u32>()
+        .unwrap_or(2);
 
     let response = format!("{}^{} = {}", number, pow, (number.pow(pow)));
 

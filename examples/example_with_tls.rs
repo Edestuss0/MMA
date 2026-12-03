@@ -4,7 +4,6 @@ use MMA::core::handle::ServerHandle;
 use MMA::core::router::Router;
 use MMA::core::server::Server;
 use bytes::Bytes;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,7 +20,7 @@ async fn main() {
         tls_handshake_timeout: Duration::from_secs(10),
     });
 
-    let config = Config{
+    let config = Config {
         tls_config: Some((*tls_config).clone()),
         ..Default::default()
     };

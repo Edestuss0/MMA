@@ -52,8 +52,7 @@ impl ServerHandle {
 }
 
 fn validate_dynamic_update(current: &Config, next: &Config) -> std::io::Result<()> {
-    let immutable_changed =
-        current.address != next.address
+    let immutable_changed = current.address != next.address
         || current.max_connections != next.max_connections
         || current.max_in_flight != next.max_in_flight
         || current.max_batch != next.max_batch
