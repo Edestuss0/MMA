@@ -1,16 +1,11 @@
-# MMA Go API (V2)
+# MMA Go API
 
-Go bindings for the MMA TCP server written in Rust. The package uses the Rust shared library through [`purego`](https://github.com/ebitengine/purego); it does not use `cgo`.
-
-The API has one request representation: `RequestInfo`. Synchronous callbacks receive a zero-copy, callback-scoped view of the native request. Responses are completed through one V2 ABI call.
-
-> **Native ABI compatibility is mandatory.** The Go package and `MMA.dll` / `libMMA.so` / `libMMA.dylib` must come from matching MMA source revisions. A Go package that expects the V2 symbols cannot work with an older native library, even if the library loads successfully.
+Go bindings for the MMA TCP server written in Rust. The package uses the Rust shared library through [`purego`](https://github.com/ebitengine/purego)
 
 ## Contents
 
 - [Requirements](#requirements)
 - [Install the Go package](#install-the-go-package)
-- [Build and select the native library](#build-and-select-the-native-library)
 - [Quick start](#quick-start)
 - [RequestInfo and memory ownership](#requestinfo-and-memory-ownership)
 - [Route handlers and responses](#route-handlers-and-responses)
@@ -20,15 +15,10 @@ The API has one request representation: `RequestInfo`. Synchronous callbacks rec
 - [TLS](#tls)
 - [Lifecycle and shutdown](#lifecycle-and-shutdown)
 - [Errors](#errors)
-- [Performance characteristics](#performance-characteristics)
-- [Testing](#testing)
-- [Troubleshooting](#troubleshooting)
 
 ## Requirements
 
 - Go 1.21 or newer.
-- A native MMA shared library built for the current operating system and CPU architecture.
-- A native library implementing the same V2 C ABI as this Go package.
 
 Supported native targets in the current loader:
 
@@ -49,7 +39,6 @@ The Go module path is `github.com/Edestuss0/MMA`; the package is in its `/go` su
 import cabi "github.com/Edestuss0/MMA/go"
 ```
 
-For a published release, select a tag that contains this V2 Go API **and** a matching native artifact:
 
 ```powershell
 go get github.com/Edestuss0/MMA/go@<matching-version>
@@ -125,9 +114,9 @@ func run() error {
     return nil
 }
 
-func echo(_ *cabi.RequestInfo, response *cabi.ResponseBuilder) error {
+func echo(request *cabi.RequestInfo, response *cabi.ResponseBuilder) error {
     // Rust clones the original Bytes allocation. No payload copy is needed.
-    return response.SetPayloadFromRequest()
+    return response.SetPayload(request.Payload)
 }
 
 func pow(request *cabi.RequestInfo, response *cabi.ResponseBuilder) error {
@@ -637,43 +626,6 @@ if err := server.Start(); err != nil {
 ```
 
 `ErrIncomplete`, `ErrEncode`, and `ErrDecode` are also exposed for protocol-level error reporting where applicable.
-
-## Performance characteristics
-
-The synchronous route path is designed to keep ABI transitions and allocations low:
-
-- one Rust-to-Go V2 callback carries the complete request descriptor;
-- there are no per-field native request getters and no request `retain/release` calls;
-- `RequestInfo.Payload` is a borrowed `[]byte` view and is not copied into Go;
-- the response is submitted through one `mma_fast_request_complete` call;
-- `SetPayloadFromRequest()` lets Rust clone the original `Bytes` allocation instead of copying the payload;
-- `SetPayloadInline()` uses a fixed 128-byte response buffer;
-- `ResponseBuilder` keeps the first eight option descriptors inline;
-- request metadata keeps the first eight options inline in reusable callback storage.
-
-For short CPU-only handlers such as ECHO and simple arithmetic, synchronous processing usually avoids unnecessary goroutine and queue overhead. For blocking I/O or expensive work, do not block a Tokio worker. Clone the request and use a bounded application-owned worker pool/queue. The built-in async channel registration methods create one goroutine per callback and do not impose a concurrency limit.
-
-Benchmark results for Go-only adapter helpers do not represent end-to-end TCP throughput. Measure the complete server with the same native build, protocol configuration, connection count, payload, concurrency and workload on both implementations.
-
-## Testing
-
-From the MMA repository/module root:
-
-```powershell
-go test ./go
-go test -race ./go
-go vet ./go
-go build ./...
-```
-
-The tests that exercise the real native library are behind the `native_integration` build tag. Run them only with a V2 native library built from the matching Rust source revision:
-
-```powershell
-$env:MMA_NATIVE_DIR = 'E:\projects\messanger\MMA\target\release'
-go test -tags native_integration ./go
-```
-
-A successful ordinary Go unit test run does not prove that the installed DLL exports every V2 symbol. The native integration run is the relevant check for the real Rust ABI.
 
 ---
 
