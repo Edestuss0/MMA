@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 /* ABI 3: unified callback-scoped RequestInfo API. */
-#define MMA_ABI_VERSION 3u
+#define MMA_ABI_VERSION 4u
 
 /* Status codes returned by the library. */
 enum {
@@ -73,25 +73,25 @@ typedef struct MMA_TLSConfig {
 /* All *_timeout_ms fields are expressed in milliseconds. */
 typedef struct MMA_ServerConfig {
     const char *bind_ip;
-    uint16_t port;
-    uint32_t max_batch;
-    uint32_t max_in_flight;
-    MMA_FramerConfig framer;
-    uint32_t max_connections;
+    const MMA_TLSConfig *tls_config;
     uint64_t drain_timeout_ms;
     uint64_t shutdown_grace_ms;
     uint64_t request_timeout_ms;
     uint64_t write_timeout_ms;
     uint64_t socket_backoff_us;
-    const MMA_TLSConfig *tls_config;
+    MMA_FramerConfig framer;
+    uint32_t max_batch;
+    uint32_t max_in_flight;
+    uint32_t max_connections;
+    uint16_t port;
 } MMA_ServerConfig;
 
 /* A borrowed option descriptor. All bytes remain valid only in the callback. */
 typedef struct MMA_OptionInfo {
     const uint8_t *key;
-    size_t key_len;
     const uint8_t *value;
-    size_t value_len;
+    uint16_t key_len;
+    uint16_t value_len;
 } MMA_OptionInfo;
 
 /*
@@ -101,23 +101,25 @@ typedef struct MMA_OptionInfo {
  */
 typedef struct MMA_RequestInfo {
     const uint8_t *route;
-    size_t route_len;
+    const uint8_t *payload;
+    const MMA_OptionInfo *options;
+    uint32_t payload_len;
+    uint32_t request_id;
+    uint8_t route_len;
     uint8_t opcode;
     uint8_t version;
-    uint32_t request_id;
-    const uint8_t *payload;
-    size_t payload_len;
-    const MMA_OptionInfo *options;
-    size_t options_count;
+    uint8_t options_count;
 } MMA_RequestInfo;
 
 /* Response buffers are borrowed and copied/retained before the ABI call returns. */
 typedef struct MMA_ResponseInfo {
-    uint8_t opcode;
+    const uint8_t *route;
     const uint8_t *payload;
-    size_t payload_len;
     const MMA_OptionInfo *options;
-    size_t options_count;
+    uint32_t payload_len;
+    uint8_t opcode;
+    uint8_t route_len;
+    uint8_t options_count;
 } MMA_ResponseInfo;
 
 /*

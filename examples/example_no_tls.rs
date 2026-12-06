@@ -1,3 +1,4 @@
+use MMA::config::config::BodyOrder::{self};
 use MMA::config::config::{BigBytesConfig, Config, FramerConfig};
 use MMA::core::commands::{Request, Response, ResponseOpcode};
 use MMA::core::handle::ServerHandle;
@@ -16,9 +17,7 @@ async fn main() {
             max_message_length: 10 * 1000 * 1000,
             route_len_pos: 6,
             options_count_pos: 7,
-            route_order: 3,
-            options_order: 2,
-            payload_order: 1,
+            body_order: BodyOrder::PayloadOptionsRoute,
             options_key_first: true,
             header_length: 29,
             big_bytes_config: BigBytesConfig {
@@ -128,9 +127,7 @@ async fn change(_req: Request, res: Response, handle: ServerHandle) -> Response 
             max_message_length: 10 * 1000 * 1000,
             route_len_pos: 6,
             options_count_pos: 7,
-            route_order: 3,
-            options_order: 2,
-            payload_order: 1,
+            body_order: BodyOrder::PayloadOptionsRoute,
             options_key_first: false,
             header_length: 35,
             big_bytes_config: BigBytesConfig {
@@ -175,7 +172,7 @@ async fn pow(req: Request, mut res: Response) -> Response {
 async fn send(req: Request, _: u32, handle: ServerHandle) {
     let payload = req.payload.clone();
 
-    let mut response = Response::new(0);
+    let mut response = Response::new(0, Bytes::from("SEND"));
     response.payload = payload;
 
     let _ = handle.send_to_channel(0, response).await;
@@ -184,7 +181,7 @@ async fn send(req: Request, _: u32, handle: ServerHandle) {
 async fn disconnect(req: Request, conn_id: u32, handle: ServerHandle) {
     let payload = str::from_utf8(&req.payload).unwrap_or("Invalid data");
 
-    let mut response = Response::new(0);
+    let mut response = Response::new(0, Bytes::from("DISCONNECT"));
     response.payload = Bytes::from(format!("Disconnect: payload: {payload}, id: {conn_id}"));
 
     let _ = handle.send_to_channel(0, response).await;
@@ -193,7 +190,7 @@ async fn disconnect(req: Request, conn_id: u32, handle: ServerHandle) {
 async fn connect(req: Request, conn_id: u32, handle: ServerHandle) {
     let payload = str::from_utf8(&req.payload).unwrap_or("Invalid data");
 
-    let mut response = Response::new(0);
+    let mut response = Response::new(0, Bytes::from("CONNECT"));
     response.payload = Bytes::from(format!("Connect: payload: {payload}, id: {conn_id}"));
 
     let _ = handle.send_to_channel(0, response).await;

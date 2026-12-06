@@ -149,6 +149,7 @@ impl Router {
                 },
                 payload: Bytes::from("Incorrect protocol version"),
                 options: Vec::new(),
+                route: frame.route.clone(),
             });
         }
 
@@ -161,7 +162,7 @@ impl Router {
         }
         match self.routes.get(&frame.route) {
             Some(handler) => {
-                let response = Response::new(frame.headers.req_id);
+                let response = Response::new(frame.headers.req_id, frame.route.clone());
                 handler(frame, response).await
             }
             None => Response {
@@ -172,6 +173,7 @@ impl Router {
                 },
                 payload: Bytes::from("No such method"),
                 options: vec![],
+                route: frame.route,
             },
         }
     }
@@ -203,6 +205,7 @@ impl Router {
                 },
                 payload: Bytes::from("No such method"),
                 options: vec![],
+                route: frame.route,
             }),
         }
     }

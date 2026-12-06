@@ -224,11 +224,12 @@ pub struct Response {
     pub headers: ResponseHeaders,
     pub payload: Bytes,
     pub options: Vec<(Bytes, Bytes)>,
+    pub route: Bytes,
 }
 
 impl Response {
     #[must_use]
-    pub const fn new(req_id: u32) -> Self {
+    pub const fn new(req_id: u32, route: Bytes) -> Self {
         Self {
             headers: ResponseHeaders {
                 version: MMA_VERSION,
@@ -237,6 +238,7 @@ impl Response {
             },
             payload: Bytes::new(),
             options: vec![],
+            route: route,
         }
     }
 
@@ -246,6 +248,10 @@ impl Response {
 
     pub fn set_payload(&mut self, payload: Bytes) {
         self.payload = payload;
+    }
+
+    pub fn set_route(&mut self, route: Bytes) {
+        self.route = route;
     }
 
     fn set_option(&mut self, key: &[u8], value: Bytes) {
@@ -421,7 +427,7 @@ impl Response {
     }
 
     #[must_use]
-    pub fn graceful_shutdown_response(req_id: u32) -> Self {
+    pub fn graceful_shutdown_response(req_id: u32, route: Bytes) -> Self {
         Self {
             headers: ResponseHeaders {
                 version: MMA_VERSION,
@@ -430,11 +436,12 @@ impl Response {
             },
             payload: Bytes::from("Server has been closed"),
             options: vec![],
+            route: route,
         }
     }
 
     #[must_use]
-    pub fn internal_error(req_id: u32) -> Self {
+    pub fn internal_error(req_id: u32, route: Bytes) -> Self {
         Self {
             headers: ResponseHeaders {
                 version: MMA_VERSION,
@@ -443,10 +450,11 @@ impl Response {
             },
             payload: Bytes::from("Internal server error"),
             options: vec![],
+            route: route,
         }
     }
 
-    pub fn bad_request(req_id: u32, payload: Option<Bytes>) -> Self {
+    pub fn bad_request(req_id: u32, payload: Option<Bytes>, route: Option<Bytes>) -> Self {
         Self {
             headers: ResponseHeaders {
                 version: MMA_VERSION,
@@ -458,11 +466,12 @@ impl Response {
                 None => Bytes::from("Bad request"),
             },
             options: vec![],
+            route: if let Some(r) = route { r } else { Bytes::new() },
         }
     }
 
     #[must_use]
-    pub fn connection_type_mismatch(req_id: u32) -> Self {
+    pub fn connection_type_mismatch(req_id: u32, route: Bytes) -> Self {
         Self {
             headers: ResponseHeaders {
                 version: MMA_VERSION,
@@ -471,11 +480,12 @@ impl Response {
             },
             payload: Bytes::from("Connection type mismatch"),
             options: vec![],
+            route: route,
         }
     }
 
     #[must_use]
-    pub fn channel_connected(req_id: u32) -> Self {
+    pub fn channel_connected(req_id: u32, route: Bytes) -> Self {
         Self {
             headers: ResponseHeaders {
                 version: MMA_VERSION,
@@ -484,10 +494,11 @@ impl Response {
             },
             payload: Bytes::from("Channel connected successfully"),
             options: vec![],
+            route: route,
         }
     }
 
-    pub const fn conflict(req_id: u32, payload: Bytes) -> Self {
+    pub const fn conflict(req_id: u32, payload: Bytes, route: Bytes) -> Self {
         Self {
             headers: ResponseHeaders {
                 version: MMA_VERSION,
@@ -496,11 +507,12 @@ impl Response {
             },
             payload,
             options: vec![],
+            route: route,
         }
     }
 
     #[must_use]
-    pub fn timeout(req_id: u32) -> Self {
+    pub fn timeout(req_id: u32, route: Bytes) -> Self {
         Self {
             headers: ResponseHeaders {
                 version: MMA_VERSION,
@@ -509,6 +521,7 @@ impl Response {
             },
             payload: Bytes::from("Timeout error"),
             options: vec![],
+            route: route,
         }
     }
 }

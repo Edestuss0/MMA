@@ -91,6 +91,7 @@ async fn feed_response<S>(
 where
     S: AsyncConnection,
 {
+    let route = res.route.clone();
     match sink.feed(res).await {
         Ok(()) => {
             return Ok(());
@@ -115,7 +116,11 @@ where
             };
 
             if let Err(er) = sink
-                .feed(Response::bad_request(req_id.unwrap_or(0), Some(message)))
+                .feed(Response::bad_request(
+                    req_id.unwrap_or(0),
+                    Some(message),
+                    Some(route),
+                ))
                 .await
             {
                 return Err(er);

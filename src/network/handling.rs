@@ -24,21 +24,23 @@ where
     T: Fn(u32) -> Result<(), String> + Send + Sync + 'static,
 {
     let req_id = cmd.headers.req_id;
+    let route = cmd.route.clone();
 
     match &cmd.headers.opcode {
         RequestOpcode::ChannelConnect => {
             if cmd.route == ReservedRoutes::CHANNEL_CONNECT.as_bytes() {
                 if let Err(e) = context.register_connect(cmd).await {
-                    let mut response = Response::internal_error(req_id);
+                    let mut response = Response::internal_error(req_id, route);
                     response.payload = Bytes::from(e);
                     return Ok(response);
                 }
 
-                return Ok(Response::channel_connected(req_id));
+                return Ok(Response::channel_connected(req_id, route));
             } else {
                 return Ok(Response::bad_request(
                     req_id,
                     Some(Bytes::from("Route must match the opcode")),
+                    Some(route),
                 ));
             }
         }
@@ -52,7 +54,7 @@ where
                     return Err(cmd);
                 }
                 Err(_) => {
-                    let mut response = Response::internal_error(req_id);
+                    let mut response = Response::internal_error(req_id, route);
                     response.payload = Bytes::from("Cannot change the socket status");
                     return Ok(response);
                 }
@@ -62,6 +64,7 @@ where
             return Ok(Response::bad_request(
                 req_id,
                 Some(Bytes::from("Socket status mismatch")),
+                Some(route),
             ));
         }
     }
@@ -76,6 +79,7 @@ where
     T: Fn(u32) -> Result<(), String> + Send + Sync + 'static,
 {
     let req_id = cmd.headers.req_id;
+    let route = cmd.route.clone();
 
     let status = SocketStatus::from_u64(context.socket_status.load(Ordering::Acquire));
 
@@ -87,28 +91,29 @@ where
                     .await
                 {
                     Ok(response) => response,
-                    Err(_) => Response::internal_error(req_id),
+                    Err(_) => Response::internal_error(req_id, route),
                 };
 
                 return Some(response);
             }
-            return Some(Response::connection_type_mismatch(req_id));
+            return Some(Response::connection_type_mismatch(req_id, route));
         }
         SocketStatus::Channel(conn_id) => match cmd.headers.opcode {
             RequestOpcode::ChannelConnect => {
                 return Some(Response::conflict(
                     req_id,
                     Bytes::from("Channel already connected"),
+                    route,
                 ));
             }
             RequestOpcode::ChannelMessage => {
-                if cmd.route == ReservedRoutes::CHANNEL_DISCONNECT.as_bytes() {
+                if &route == ReservedRoutes::CHANNEL_DISCONNECT.as_bytes() {
                     if AssertUnwindSafe(context.router.on_channel_disconnect(cmd.clone(), conn_id))
                         .catch_unwind()
                         .await
                         .is_err()
                     {
-                        return Some(Response::internal_error(req_id));
+                        return Some(Response::internal_error(req_id, route));
                     }
                     context.disconnect();
                     return None;
@@ -121,13 +126,13 @@ where
                         return Some(r);
                     }
                     Err(_) => {
-                        return Some(Response::internal_error(req_id));
+                        return Some(Response::internal_error(req_id, route));
                     }
                     _ => {}
                 }
             }
             RequestOpcode::Once => {
-                return Some(Response::connection_type_mismatch(req_id));
+                return Some(Response::connection_type_mismatch(req_id, route));
             }
         },
         _ => {

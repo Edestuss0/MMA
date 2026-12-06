@@ -104,12 +104,14 @@ func putRequestStorage(storage *requestStorage) {
 	if storage == nil {
 		return
 	}
+
 	count := int(storage.optionCount)
 	if count <= len(storage.inlineOptions) {
 		clear(storage.inlineOptions[:count])
 	} else {
 		clear(storage.overflowOptions[:count])
 	}
+
 	storage.info = RequestInfo{}
 	storage.optionCount = 0
 	storage.overflowOptions = storage.overflowOptions[:0]
@@ -122,10 +124,13 @@ func (storage *requestStorage) optionsFor(count int) []Option {
 		storage.optionCount = 0
 		return nil
 	}
-	storage.optionCount = uint8(count) // request descriptor validation caps this at 255
+
+	// The ABI stores options_count in uint8, so count is at most 255.
+	storage.optionCount = uint8(count)
 	if count <= len(storage.inlineOptions) {
 		return storage.inlineOptions[:count]
 	}
+
 	if cap(storage.overflowOptions) < count {
 		storage.overflowOptions = make([]Option, count)
 	} else {
@@ -134,28 +139,26 @@ func (storage *requestStorage) optionsFor(count int) []Option {
 	return storage.overflowOptions
 }
 
-// requestInfoFromNative reads the single request descriptor. Payload is exposed as
-// a borrowed []byte slice without copying; route and option strings are also
-// views into native storage. The caller must keep the callback active and must
-// not retain this RequestInfo unless it first calls Clone.
+// requestInfoFromNative reads the compact ABI 4 request descriptor.
+// Payload and strings are borrowed views into native memory and remain valid
+// only until the native callback returns. Call RequestInfo.Clone before keeping
+// any of these values beyond the callback.
 func requestInfoFromNative(pointer unsafe.Pointer, storage *requestStorage) (*RequestInfo, error) {
 	if pointer == nil || storage == nil {
 		return nil, ErrInvalidArgument
 	}
+
 	info := (*nativeRequestInfo)(pointer)
 
-	routeLen, err := nativeSizeToInt(info.routeLen)
-	if err != nil || routeLen > 255 {
-		return nil, ErrInvalidArgument
-	}
-	payloadLen, err := nativeSizeToInt(info.payloadLen)
+	// These lengths use the exact wire-format widths in ABI 4:
+	// route_len/options_count are uint8 and payload_len is uint32.
+	routeLen := int(info.routeLen)
+	payloadLen, err := nativeU32ToInt(info.payloadLen)
 	if err != nil {
-		return nil, ErrInvalidArgument
+		return nil, err
 	}
-	optionCount, err := nativeSizeToInt(info.optionsCount)
-	if err != nil || optionCount > 255 {
-		return nil, ErrInvalidArgument
-	}
+	optionCount := int(info.optionsCount)
+
 	if (routeLen != 0 && info.route == nil) ||
 		(payloadLen != 0 && info.payload == nil) ||
 		(optionCount != 0 && info.options == nil) {
@@ -176,22 +179,20 @@ func requestInfoFromNative(pointer unsafe.Pointer, storage *requestStorage) (*Re
 	if optionCount != 0 {
 		views := unsafe.Slice((*nativeOptionInfo)(info.options), optionCount)
 		options = storage.optionsFor(optionCount)
+
 		for i, view := range views {
-			keyLen, keyErr := nativeSizeToInt(view.keyLength)
-			valueLen, valueErr := nativeSizeToInt(view.valueLength)
-			if keyErr != nil || valueErr != nil ||
-				(keyLen != 0 && view.keyPointer == nil) ||
-				(valueLen != 0 && view.valuePointer == nil) {
+			// Option lengths are uint16 in ABI 4, matching the wire format.
+			keyLen := int(view.keyLength)
+			valueLen := int(view.valueLength)
+
+			// The wire format does not permit empty option keys or values.
+			if keyLen == 0 || valueLen == 0 ||
+				view.keyPointer == nil || view.valuePointer == nil {
 				return nil, ErrInvalidArgument
 			}
 
-			var key, value string
-			if keyLen != 0 {
-				key = unsafe.String((*byte)(view.keyPointer), keyLen)
-			}
-			if valueLen != 0 {
-				value = unsafe.String((*byte)(view.valuePointer), valueLen)
-			}
+			key := unsafe.String((*byte)(view.keyPointer), keyLen)
+			value := unsafe.String((*byte)(view.valuePointer), valueLen)
 			options[i] = Option{Key: key, Value: value}
 		}
 	}
@@ -207,11 +208,13 @@ func requestInfoFromNative(pointer unsafe.Pointer, storage *requestStorage) (*Re
 	return &storage.info, nil
 }
 
-func nativeSizeToInt(size uintptr) (int, error) {
-	if size > uintptr(^uint(0)>>1) {
+// nativeU32ToInt prevents overflow on 32-bit Go targets. On the supported
+// 64-bit release targets every uint32 value is representable as int.
+func nativeU32ToInt(value uint32) (int, error) {
+	if uint64(value) > uint64(^uint(0)>>1) {
 		return 0, ErrInvalidArgument
 	}
-	return int(size), nil
+	return int(value), nil
 }
 
 func nativeRouteCallback(_ purego.CDecl, completionToken unsafe.Pointer, info unsafe.Pointer, userData uintptr) uintptr {
@@ -246,7 +249,9 @@ func nativeRouteCallbackImpl(requestToken, infoPointer unsafe.Pointer, userData 
 		_ = builder.SetPayload(invalidRequestPayload)
 	} else {
 		nativeInfo := (*nativeRequestInfo)(infoPointer)
-		builder.setNativeRequestPayload(nativeInfo.payload, nativeInfo.payloadLen)
+		// ResponseBuilder stores this length as uintptr internally; the ABI
+		// descriptor itself correctly uses uint32.
+		builder.setNativeRequestPayload(nativeInfo.payload, uint32(nativeInfo.payloadLen))
 
 		request, err := requestInfoFromNative(infoPointer, storage)
 		if err != nil {

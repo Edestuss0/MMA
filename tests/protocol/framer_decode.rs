@@ -1,749 +1,307 @@
 use std::sync::{Arc, RwLock};
 
-use MMA::{
-    config::config::{BigBytesConfig, FramerConfig, MMA_VERSION, RESERVED_SUFFIX},
-    core::commands::{Request, RequestHeaders, RequestOpcode},
-    protocol::framer::Framer,
-};
-use bytes::{BufMut, Bytes, BytesMut};
-use rand::{Rng, RngExt};
+use bytes::{Bytes, BytesMut};
 use tokio_util::codec::Decoder;
 
-fn encode_big_bytes(
-    dst: &mut BytesMut,
-    frame_start: usize,
-    header_length: u8,
-    config: &BigBytesConfig,
-    vals: (u32, u32, u32),
-) {
-    let (options_len, payload_len, req_id) = vals;
+use MMA::{
+    config::config::{BigBytesConfig, BodyOrder, FramerConfig, MMA_VERSION, RESERVED_SUFFIX},
+    core::commands::{ProtocolError, Request, RequestHeaders, RequestOpcode},
+    protocol::framer::Framer,
+};
 
-    let big_bytes_start = frame_start + header_length as usize - RESERVED_SUFFIX as usize;
+fn all_body_orders() -> [BodyOrder; 6] {
+    [
+        BodyOrder::RouteOptionsPayload,
+        BodyOrder::RoutePayloadOptions,
+        BodyOrder::OptionsRoutePayload,
+        BodyOrder::OptionsPayloadRoute,
+        BodyOrder::PayloadRouteOptions,
+        BodyOrder::PayloadOptionsRoute,
+    ]
+}
 
-    let opt_pos = big_bytes_start + (config.options_len_order as usize - 1) * 4;
-    let pay_pos = big_bytes_start + (config.payload_len_order as usize - 1) * 4;
-    let req_pos = big_bytes_start + (config.req_id_order as usize - 1) * 4;
+fn all_big_bytes_orders() -> [[u8; 3]; 6] {
+    [
+        [1, 2, 3],
+        [1, 3, 2],
+        [2, 1, 3],
+        [2, 3, 1],
+        [3, 1, 2],
+        [3, 2, 1],
+    ]
+}
 
-    dst[opt_pos..opt_pos + 4].copy_from_slice(&options_len.to_be_bytes());
-    dst[pay_pos..pay_pos + 4].copy_from_slice(&payload_len.to_be_bytes());
-    dst[req_pos..req_pos + 4].copy_from_slice(&req_id.to_be_bytes());
+fn new_framer(config: &FramerConfig) -> Framer {
+    Framer::new(Arc::new(RwLock::new(config.clone()))).expect("test FramerConfig must be valid")
+}
+
+fn sample_request() -> Request {
+    let route = Bytes::from_static(b"/v1/messages/send");
+    let payload = Bytes::from_static(b"payload\0with\xffbinary-data");
+    let options = vec![
+        (
+            Bytes::from_static(b"content-type"),
+            Bytes::from_static(b"application/octet-stream"),
+        ),
+        (
+            Bytes::from_static(b"encoding"),
+            Bytes::from_static(b"binary"),
+        ),
+        (Bytes::from_static(b"sequence"), Bytes::from_static(b"42")),
+    ];
+    let options_len = encoded_options(&options, true).len();
+
+    Request {
+        headers: RequestHeaders {
+            opcode: RequestOpcode::Once,
+            version: MMA_VERSION,
+            payload_len: payload.len() as u32,
+            route_len: route.len() as u8,
+            options_len: options_len as u32,
+            options_count: options.len() as u8,
+            req_id: 0x1234_5678,
+        },
+        payload,
+        route,
+        options,
+    }
+}
+
+fn encoded_options(options: &[(Bytes, Bytes)], key_first: bool) -> Vec<u8> {
+    let mut encoded = Vec::new();
+
+    for (key, value) in options {
+        encoded.extend_from_slice(&(key.len() as u16).to_be_bytes());
+        encoded.extend_from_slice(&(value.len() as u16).to_be_bytes());
+
+        if key_first {
+            encoded.extend_from_slice(key);
+            encoded.extend_from_slice(value);
+        } else {
+            encoded.extend_from_slice(value);
+            encoded.extend_from_slice(key);
+        }
+    }
+
+    encoded
+}
+
+/// Builds a request frame independently of the production Encoder.
+/// This prevents matching Encoder/Decoder mistakes from making round-trip tests pass.
+fn encode_request_frame(config: &FramerConfig, request: &Request) -> BytesMut {
+    let header_len = config.header_length as usize;
+    let suffix_len = RESERVED_SUFFIX as usize;
+    assert!(header_len >= suffix_len);
+
+    let options = encoded_options(&request.options, config.options_key_first);
+    let route_len = request.route.len();
+    let payload_len = request.payload.len();
+
+    assert!(route_len <= u8::MAX as usize);
+    assert!(options.len() <= u32::MAX as usize);
+    assert!(payload_len <= u32::MAX as usize);
+    assert!(request.options.len() <= u8::MAX as usize);
+
+    let mut frame = BytesMut::with_capacity(header_len + route_len + options.len() + payload_len);
+    frame.resize(header_len, 0);
+
+    frame[(config.opcode_pos - 1) as usize] = request.headers.opcode as u8;
+    frame[(config.version_pos - 1) as usize] = request.headers.version;
+    frame[(config.route_len_pos - 1) as usize] = route_len as u8;
+    frame[(config.options_count_pos - 1) as usize] = request.headers.options_count;
+
+    let mut big_bytes = [0_u8; 12];
+    let mut values = [0_u32; 3];
+    values[(config.big_bytes_config.options_len_order - 1) as usize] = options.len() as u32;
+    values[(config.big_bytes_config.payload_len_order - 1) as usize] = payload_len as u32;
+    values[(config.big_bytes_config.req_id_order - 1) as usize] = request.headers.req_id;
+
+    for (slot, value) in big_bytes.chunks_exact_mut(4).zip(values) {
+        slot.copy_from_slice(&value.to_be_bytes());
+    }
+
+    let suffix_start = header_len - suffix_len;
+    frame[suffix_start..header_len].copy_from_slice(&big_bytes);
+
+    match &config.body_order {
+        BodyOrder::RouteOptionsPayload => {
+            frame.extend_from_slice(&request.route);
+            frame.extend_from_slice(&options);
+            frame.extend_from_slice(&request.payload);
+        }
+        BodyOrder::RoutePayloadOptions => {
+            frame.extend_from_slice(&request.route);
+            frame.extend_from_slice(&request.payload);
+            frame.extend_from_slice(&options);
+        }
+        BodyOrder::OptionsRoutePayload => {
+            frame.extend_from_slice(&options);
+            frame.extend_from_slice(&request.route);
+            frame.extend_from_slice(&request.payload);
+        }
+        BodyOrder::OptionsPayloadRoute => {
+            frame.extend_from_slice(&options);
+            frame.extend_from_slice(&request.payload);
+            frame.extend_from_slice(&request.route);
+        }
+        BodyOrder::PayloadRouteOptions => {
+            frame.extend_from_slice(&request.payload);
+            frame.extend_from_slice(&request.route);
+            frame.extend_from_slice(&options);
+        }
+        BodyOrder::PayloadOptionsRoute => {
+            frame.extend_from_slice(&request.payload);
+            frame.extend_from_slice(&options);
+            frame.extend_from_slice(&request.route);
+        }
+    }
+
+    frame
 }
 
 #[test]
-fn decode_simple_request_with_default_config() {
+fn decoder_decodes_default_frame_with_options_and_binary_payload() {
     let config = FramerConfig::default();
-    let mut framer = Framer::new(Arc::new(RwLock::new(config.clone()))).unwrap();
+    let expected = sample_request();
+    let mut src = encode_request_frame(&config, &expected);
+    let mut framer = new_framer(&config);
 
-    let options = vec![
-        (Bytes::from("key1"), Bytes::from("value1")),
-        (Bytes::from("key2"), Bytes::from("value2")),
-    ];
-    let opts_len: usize = options
-        .iter()
-        .map(|(key, value)| key.len() + value.len() + 4)
-        .sum();
-    let payload = Bytes::from("Test payload");
-    let route = Bytes::from("ROUTE");
-    let header = RequestHeaders {
-        opcode: RequestOpcode::Once,
-        options_count: options.len() as u8,
-        options_len: opts_len as u32,
-        payload_len: payload.len() as u32,
-        req_id: 25,
-        route_len: route.len() as u8,
-        version: MMA_VERSION,
-    };
-    let original_req = Request {
-        headers: header.clone(),
-        options: options.clone(),
-        payload: payload.clone(),
-        route: route.clone(),
-    };
+    let actual = framer
+        .decode(&mut src)
+        .expect("decoding must succeed")
+        .expect("complete frame must produce a request");
 
-    let mut bytes = BytesMut::new();
-
-    bytes.resize(config.header_length as usize, 0);
-    bytes[(config.version_pos - 1) as usize] = header.version;
-    bytes[(config.opcode_pos - 1) as usize] = header.opcode as u8;
-    bytes[(config.route_len_pos - 1) as usize] = header.route_len;
-    bytes[(config.options_count_pos - 1) as usize] = header.options_count;
-
-    encode_big_bytes(
-        &mut bytes,
-        0,
-        config.header_length,
-        &config.big_bytes_config,
-        (header.options_len, header.payload_len, header.req_id),
-    );
-
-    for i in 1..=3 {
-        if config.options_order == i {
-            let mut options_bytes = BytesMut::new();
-
-            for (key, value) in options.clone() {
-                options_bytes.put_u16(key.len() as u16);
-                options_bytes.put_u16(value.len() as u16);
-
-                if config.options_key_first {
-                    options_bytes.put_slice(&key);
-                    options_bytes.put_slice(&value);
-                } else {
-                    options_bytes.put_slice(&value);
-                    options_bytes.put_slice(&key);
-                }
-            }
-
-            bytes.put_slice(&options_bytes);
-        } else if config.route_order == i {
-            bytes.put_slice(&route);
-        } else if config.payload_order == i {
-            bytes.put_slice(&payload);
-        }
-    }
-
-    let req = framer.decode(&mut bytes).unwrap().unwrap();
-
-    assert_eq!(req, original_req);
+    assert_eq!(actual, expected);
+    assert!(src.is_empty(), "decoder must consume exactly one frame");
 }
 
 #[test]
-fn decode_simple_request_with_another_header_config() {
-    let mut config = FramerConfig::default();
-    config.header_length = 67;
-    config.opcode_pos = 4;
-    config.options_count_pos = 13;
-    config.version_pos = 7;
-    config.route_len_pos = 14;
-    let mut framer = Framer::new(Arc::new(RwLock::new(config.clone()))).unwrap();
+fn decoder_supports_all_body_orders_big_bytes_orders_and_option_layouts() {
+    for body_order in all_body_orders() {
+        for big_bytes_order in all_big_bytes_orders() {
+            for options_key_first in [true, false] {
+                let mut config = FramerConfig::default();
+                config.body_order = body_order.clone();
+                config.big_bytes_config = BigBytesConfig {
+                    options_len_order: big_bytes_order[0],
+                    payload_len_order: big_bytes_order[1],
+                    req_id_order: big_bytes_order[2],
+                };
+                config.options_key_first = options_key_first;
 
-    let options = vec![
-        (Bytes::from("key1"), Bytes::from("value1")),
-        (Bytes::from("key2"), Bytes::from("value2")),
-    ];
-    let opts_len: usize = options
-        .iter()
-        .map(|(key, value)| key.len() + value.len() + 4)
-        .sum();
-    let payload = Bytes::from("Test payload");
-    let route = Bytes::from("ROUTE");
-    let header = RequestHeaders {
-        opcode: RequestOpcode::Once,
-        options_count: options.len() as u8,
-        options_len: opts_len as u32,
-        payload_len: payload.len() as u32,
-        req_id: 25,
-        route_len: route.len() as u8,
-        version: MMA_VERSION,
-    };
-    let original_req = Request {
-        headers: header.clone(),
-        options: options.clone(),
-        payload: payload.clone(),
-        route: route.clone(),
-    };
+                let expected = sample_request();
+                let mut src = encode_request_frame(&config, &expected);
+                let mut framer = new_framer(&config);
 
-    let mut bytes = BytesMut::new();
+                let actual = framer
+                    .decode(&mut src)
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "decoding failed for body order {body_order:?}, BigBytes order \
+                             {big_bytes_order:?}, options_key_first={options_key_first}: {error}"
+                        )
+                    })
+                    .expect("complete frame must produce a request");
 
-    bytes.resize(config.header_length as usize, 0);
-    bytes[(config.version_pos - 1) as usize] = header.version;
-    bytes[(config.opcode_pos - 1) as usize] = header.opcode as u8;
-    bytes[(config.route_len_pos - 1) as usize] = header.route_len;
-    bytes[(config.options_count_pos - 1) as usize] = header.options_count;
-
-    encode_big_bytes(
-        &mut bytes,
-        0,
-        config.header_length,
-        &config.big_bytes_config,
-        (header.options_len, header.payload_len, header.req_id),
-    );
-
-    for i in 1..=3 {
-        if config.options_order == i {
-            let mut options_bytes = BytesMut::new();
-
-            for (key, value) in options.clone() {
-                options_bytes.put_u16(key.len() as u16);
-                options_bytes.put_u16(value.len() as u16);
-
-                if config.options_key_first {
-                    options_bytes.put_slice(&key);
-                    options_bytes.put_slice(&value);
-                } else {
-                    options_bytes.put_slice(&value);
-                    options_bytes.put_slice(&key);
-                }
+                assert_eq!(actual, expected);
+                assert!(src.is_empty());
             }
-
-            bytes.put_slice(&options_bytes);
-        } else if config.route_order == i {
-            bytes.put_slice(&route);
-        } else if config.payload_order == i {
-            bytes.put_slice(&payload);
         }
     }
-
-    let req = framer.decode(&mut bytes).unwrap().unwrap();
-
-    assert_eq!(req, original_req);
 }
 
 #[test]
-fn decode_simple_request_with_another_header_config_and_another_POR() {
-    let mut config = FramerConfig::default();
-    config.header_length = 67;
-    config.opcode_pos = 4;
-    config.options_count_pos = 13;
-    config.version_pos = 7;
-    config.route_len_pos = 14;
-    config.payload_order = 1;
-    config.route_order = 2;
-    config.options_order = 3;
-    let mut framer = Framer::new(Arc::new(RwLock::new(config.clone()))).unwrap();
-
-    let options = vec![
-        (Bytes::from("key1"), Bytes::from("value1")),
-        (Bytes::from("key2"), Bytes::from("value2")),
-    ];
-    let opts_len: usize = options
-        .iter()
-        .map(|(key, value)| key.len() + value.len() + 4)
-        .sum();
-    let payload = Bytes::from("Test payload");
-    let route = Bytes::from("ROUTE");
-    let header = RequestHeaders {
-        opcode: RequestOpcode::Once,
-        options_count: options.len() as u8,
-        options_len: opts_len as u32,
-        payload_len: payload.len() as u32,
-        req_id: 25,
-        route_len: route.len() as u8,
-        version: MMA_VERSION,
-    };
-    let original_req = Request {
-        headers: header.clone(),
-        options: options.clone(),
-        payload: payload.clone(),
-        route: route.clone(),
-    };
-
-    let mut bytes = BytesMut::new();
-
-    bytes.resize(config.header_length as usize, 0);
-    bytes[(config.version_pos - 1) as usize] = header.version;
-    bytes[(config.opcode_pos - 1) as usize] = header.opcode as u8;
-    bytes[(config.route_len_pos - 1) as usize] = header.route_len;
-    bytes[(config.options_count_pos - 1) as usize] = header.options_count;
-
-    encode_big_bytes(
-        &mut bytes,
-        0,
-        config.header_length,
-        &config.big_bytes_config,
-        (header.options_len, header.payload_len, header.req_id),
-    );
-
-    for i in 1..=3 {
-        if config.options_order == i {
-            let mut options_bytes = BytesMut::new();
-
-            for (key, value) in options.clone() {
-                options_bytes.put_u16(key.len() as u16);
-                options_bytes.put_u16(value.len() as u16);
-
-                if config.options_key_first {
-                    options_bytes.put_slice(&key);
-                    options_bytes.put_slice(&value);
-                } else {
-                    options_bytes.put_slice(&value);
-                    options_bytes.put_slice(&key);
-                }
-            }
-
-            bytes.put_slice(&options_bytes);
-        } else if config.route_order == i {
-            bytes.put_slice(&route);
-        } else if config.payload_order == i {
-            bytes.put_slice(&payload);
-        }
-    }
-
-    let req = framer.decode(&mut bytes).unwrap().unwrap();
-
-    assert_eq!(req, original_req);
-}
-
-#[test]
-fn decode_simple_request_with_another_header_config_and_another_POR_and_another_big_bytes_config() {
-    let mut config = FramerConfig::default();
-    config.header_length = 67;
-    config.opcode_pos = 4;
-    config.options_count_pos = 13;
-    config.version_pos = 7;
-    config.route_len_pos = 14;
-    config.payload_order = 1;
-    config.route_order = 2;
-    config.options_order = 3;
-    config.big_bytes_config.req_id_order = 1;
-    config.big_bytes_config.options_len_order = 3;
-    config.big_bytes_config.payload_len_order = 2;
-    let mut framer = Framer::new(Arc::new(RwLock::new(config.clone()))).unwrap();
-
-    let options = vec![
-        (Bytes::from("key1"), Bytes::from("value1")),
-        (Bytes::from("key2"), Bytes::from("value2")),
-    ];
-    let opts_len: usize = options
-        .iter()
-        .map(|(key, value)| key.len() + value.len() + 4)
-        .sum();
-    let payload = Bytes::from("Test payload");
-    let route = Bytes::from("ROUTE");
-    let header = RequestHeaders {
-        opcode: RequestOpcode::Once,
-        options_count: options.len() as u8,
-        options_len: opts_len as u32,
-        payload_len: payload.len() as u32,
-        req_id: 25,
-        route_len: route.len() as u8,
-        version: MMA_VERSION,
-    };
-    let original_req = Request {
-        headers: header.clone(),
-        options: options.clone(),
-        payload: payload.clone(),
-        route: route.clone(),
-    };
-
-    let mut bytes = BytesMut::new();
-
-    bytes.resize(config.header_length as usize, 0);
-    bytes[(config.version_pos - 1) as usize] = header.version;
-    bytes[(config.opcode_pos - 1) as usize] = header.opcode as u8;
-    bytes[(config.route_len_pos - 1) as usize] = header.route_len;
-    bytes[(config.options_count_pos - 1) as usize] = header.options_count;
-
-    encode_big_bytes(
-        &mut bytes,
-        0,
-        config.header_length,
-        &config.big_bytes_config,
-        (header.options_len, header.payload_len, header.req_id),
-    );
-
-    for i in 1..=3 {
-        if config.options_order == i {
-            let mut options_bytes = BytesMut::new();
-
-            for (key, value) in options.clone() {
-                options_bytes.put_u16(key.len() as u16);
-                options_bytes.put_u16(value.len() as u16);
-
-                if config.options_key_first {
-                    options_bytes.put_slice(&key);
-                    options_bytes.put_slice(&value);
-                } else {
-                    options_bytes.put_slice(&value);
-                    options_bytes.put_slice(&key);
-                }
-            }
-
-            bytes.put_slice(&options_bytes);
-        } else if config.route_order == i {
-            bytes.put_slice(&route);
-        } else if config.payload_order == i {
-            bytes.put_slice(&payload);
-        }
-    }
-
-    let req = framer.decode(&mut bytes).unwrap().unwrap();
-
-    assert_eq!(req, original_req);
-}
-
-#[test]
-fn decode_big_request_with_default_config() {
-    let mut rng = rand::rng();
+fn decoder_returns_none_for_empty_input() {
     let config = FramerConfig::default();
-    let mut framer = Framer::new(Arc::new(RwLock::new(config.clone()))).unwrap();
+    let mut framer = new_framer(&config);
+    let mut src = BytesMut::new();
 
-    let opts_count = rng.random_range((u8::MIN)..=(u8::MAX));
-    let mut options = Vec::with_capacity(opts_count as usize);
-
-    for i in 1..=opts_count {
-        let key = format!("key{i}");
-        let value = format!("value{i}");
-
-        options.push((Bytes::from(key), Bytes::from(value)));
-    }
-
-    let route = Bytes::from("ROUTE");
-    let opts_len: usize = options
-        .clone()
-        .iter()
-        .map(|(key, value)| key.len() + value.len() + 4)
-        .sum();
-
-    let max_payload = (config.max_message_length as usize)
-        .saturating_sub(config.header_length as usize + opts_len + route.len());
-
-    let payload_len = rng.random_range(0..=max_payload.min(1_000_000));
-    let mut payload = BytesMut::zeroed(payload_len as usize);
-    rng.fill_bytes(&mut payload);
-    let header = RequestHeaders {
-        opcode: RequestOpcode::Once,
-        options_count: options.len() as u8,
-        options_len: opts_len as u32,
-        payload_len: payload.len() as u32,
-        req_id: 25,
-        route_len: route.len() as u8,
-        version: MMA_VERSION,
-    };
-    let original_req = Request {
-        headers: header.clone(),
-        options: options.clone(),
-        payload: payload.clone().freeze(),
-        route: route.clone(),
-    };
-
-    let mut bytes = BytesMut::new();
-
-    bytes.resize(config.header_length as usize, 0);
-    bytes[(config.version_pos - 1) as usize] = header.version;
-    bytes[(config.opcode_pos - 1) as usize] = header.opcode as u8;
-    bytes[(config.route_len_pos - 1) as usize] = header.route_len;
-    bytes[(config.options_count_pos - 1) as usize] = header.options_count;
-
-    encode_big_bytes(
-        &mut bytes,
-        0,
-        config.header_length,
-        &config.big_bytes_config,
-        (header.options_len, header.payload_len, header.req_id),
-    );
-
-    for i in 1..=3 {
-        if config.options_order == i {
-            let mut options_bytes = BytesMut::new();
-
-            for (key, value) in options.clone() {
-                options_bytes.put_u16(key.len() as u16);
-                options_bytes.put_u16(value.len() as u16);
-
-                if config.options_key_first {
-                    options_bytes.put_slice(&key);
-                    options_bytes.put_slice(&value);
-                } else {
-                    options_bytes.put_slice(&value);
-                    options_bytes.put_slice(&key);
-                }
-            }
-
-            bytes.put_slice(&options_bytes);
-        } else if config.route_order == i {
-            bytes.put_slice(&route);
-        } else if config.payload_order == i {
-            bytes.put_slice(&(payload.clone().freeze()));
-        }
-    }
-
-    let req = framer.decode(&mut bytes).unwrap().unwrap();
-
-    assert_eq!(req, original_req);
+    assert!(framer.decode(&mut src).unwrap().is_none());
+    assert!(src.is_empty());
 }
 
 #[test]
-fn decode_big_request_with_another_header_config() {
-    let mut config = FramerConfig::default();
-    config.header_length = 67;
-    config.opcode_pos = 4;
-    config.options_count_pos = 13;
-    config.version_pos = 7;
-    config.route_len_pos = 14;
-    let mut framer = Framer::new(Arc::new(RwLock::new(config.clone()))).unwrap();
+fn decoder_waits_for_partial_header_and_partial_body() {
+    let config = FramerConfig::default();
+    let expected = sample_request();
+    let frame = encode_request_frame(&config, &expected);
+    let header_len = config.header_length as usize;
 
-    let mut rng = rand::rng();
-    let opts_count = rng.random_range((u8::MIN)..=(u8::MAX));
-    let mut options = Vec::with_capacity(opts_count as usize);
+    let mut framer = new_framer(&config);
+    let mut src = BytesMut::from(&frame[..header_len - 1]);
 
-    for i in 1..=opts_count {
-        let key = format!("key{i}");
-        let value = format!("value{i}");
+    assert!(framer.decode(&mut src).unwrap().is_none());
+    assert_eq!(src.as_ref(), &frame[..header_len - 1]);
 
-        options.push((Bytes::from(key), Bytes::from(value)));
-    }
+    src.extend_from_slice(&frame[header_len - 1..header_len + 1]);
+    assert!(framer.decode(&mut src).unwrap().is_none());
+    assert_eq!(src.as_ref(), &frame[..header_len + 1]);
 
-    let route = Bytes::from("ROUTE");
-    let opts_len: usize = options
-        .clone()
-        .iter()
-        .map(|(key, value)| key.len() + value.len() + 4)
-        .sum();
+    src.extend_from_slice(&frame[header_len + 1..]);
+    let actual = framer
+        .decode(&mut src)
+        .unwrap()
+        .expect("completed frame must be decoded");
 
-    let max_payload = (config.max_message_length as usize)
-        .saturating_sub(config.header_length as usize + opts_len + route.len());
-
-    let payload_len = rng.random_range(0..=max_payload.min(1_000_000));
-    let mut payload = BytesMut::zeroed(payload_len as usize);
-    rng.fill_bytes(&mut payload);
-    let header = RequestHeaders {
-        opcode: RequestOpcode::Once,
-        options_count: options.len() as u8,
-        options_len: opts_len as u32,
-        payload_len: payload.len() as u32,
-        req_id: 25,
-        route_len: route.len() as u8,
-        version: MMA_VERSION,
-    };
-    let original_req = Request {
-        headers: header.clone(),
-        options: options.clone(),
-        payload: payload.clone().freeze(),
-        route: route.clone(),
-    };
-
-    let mut bytes = BytesMut::new();
-
-    bytes.resize(config.header_length as usize, 0);
-    bytes[(config.version_pos - 1) as usize] = header.version;
-    bytes[(config.opcode_pos - 1) as usize] = header.opcode as u8;
-    bytes[(config.route_len_pos - 1) as usize] = header.route_len;
-    bytes[(config.options_count_pos - 1) as usize] = header.options_count;
-
-    encode_big_bytes(
-        &mut bytes,
-        0,
-        config.header_length,
-        &config.big_bytes_config,
-        (header.options_len, header.payload_len, header.req_id),
-    );
-
-    for i in 1..=3 {
-        if config.options_order == i {
-            let mut options_bytes = BytesMut::new();
-
-            for (key, value) in options.clone() {
-                options_bytes.put_u16(key.len() as u16);
-                options_bytes.put_u16(value.len() as u16);
-
-                if config.options_key_first {
-                    options_bytes.put_slice(&key);
-                    options_bytes.put_slice(&value);
-                } else {
-                    options_bytes.put_slice(&value);
-                    options_bytes.put_slice(&key);
-                }
-            }
-
-            bytes.put_slice(&options_bytes);
-        } else if config.route_order == i {
-            bytes.put_slice(&route);
-        } else if config.payload_order == i {
-            bytes.put_slice(&payload);
-        }
-    }
-
-    let req = framer.decode(&mut bytes).unwrap().unwrap();
-
-    assert_eq!(req, original_req);
+    assert_eq!(actual, expected);
+    assert!(src.is_empty());
 }
 
 #[test]
-fn decode_big_request_with_another_header_config_and_another_POR() {
-    let mut config = FramerConfig::default();
-    config.header_length = 67;
-    config.opcode_pos = 4;
-    config.options_count_pos = 13;
-    config.version_pos = 7;
-    config.route_len_pos = 14;
-    config.payload_order = 1;
-    config.route_order = 2;
-    config.options_order = 3;
-    let mut framer = Framer::new(Arc::new(RwLock::new(config.clone()))).unwrap();
+fn decoder_reads_multiple_frames_from_one_buffer() {
+    let config = FramerConfig::default();
+    let first = sample_request();
 
-    let mut rng = rand::rng();
-    let opts_count = rng.random_range((u8::MIN)..=(u8::MAX));
-    let mut options = Vec::with_capacity(opts_count as usize);
+    let mut second = sample_request();
+    second.headers.req_id = 0x8765_4321;
+    second.route = Bytes::from_static(b"/v1/health");
+    second.payload = Bytes::from_static(b"ok");
+    second.options.clear();
+    second.headers.route_len = second.route.len() as u8;
+    second.headers.payload_len = second.payload.len() as u32;
+    second.headers.options_len = 0;
+    second.headers.options_count = 0;
 
-    for i in 1..=opts_count {
-        let key = format!("key{i}");
-        let value = format!("value{i}");
+    let mut src = encode_request_frame(&config, &first);
+    src.extend_from_slice(&encode_request_frame(&config, &second));
 
-        options.push((Bytes::from(key), Bytes::from(value)));
-    }
+    let mut framer = new_framer(&config);
 
-    let route = Bytes::from("ROUTE");
+    let actual_first = framer.decode(&mut src).unwrap().unwrap();
+    let actual_second = framer.decode(&mut src).unwrap().unwrap();
 
-    let opts_len: usize = options
-        .clone()
-        .iter()
-        .map(|(key, value)| key.len() + value.len() + 4)
-        .sum();
-
-    let max_payload = (config.max_message_length as usize)
-        .saturating_sub(config.header_length as usize + opts_len + route.len());
-
-    let payload_len = rng.random_range(0..=max_payload.min(1_000_000));
-    let payload = BytesMut::zeroed(payload_len as usize);
-    let header = RequestHeaders {
-        opcode: RequestOpcode::Once,
-        options_count: options.len() as u8,
-        options_len: opts_len as u32,
-        payload_len: payload.len() as u32,
-        req_id: 25,
-        route_len: route.len() as u8,
-        version: MMA_VERSION,
-    };
-    let original_req = Request {
-        headers: header.clone(),
-        options: options.clone(),
-        payload: payload.clone().freeze(),
-        route: route.clone(),
-    };
-
-    let mut bytes = BytesMut::new();
-
-    bytes.resize(config.header_length as usize, 0);
-    bytes[(config.version_pos - 1) as usize] = header.version;
-    bytes[(config.opcode_pos - 1) as usize] = header.opcode as u8;
-    bytes[(config.route_len_pos - 1) as usize] = header.route_len;
-    bytes[(config.options_count_pos - 1) as usize] = header.options_count;
-
-    encode_big_bytes(
-        &mut bytes,
-        0,
-        config.header_length,
-        &config.big_bytes_config,
-        (header.options_len, header.payload_len, header.req_id),
-    );
-
-    for i in 1..=3 {
-        if config.options_order == i {
-            let mut options_bytes = BytesMut::new();
-
-            for (key, value) in options.clone() {
-                options_bytes.put_u16(key.len() as u16);
-                options_bytes.put_u16(value.len() as u16);
-
-                if config.options_key_first {
-                    options_bytes.put_slice(&key);
-                    options_bytes.put_slice(&value);
-                } else {
-                    options_bytes.put_slice(&value);
-                    options_bytes.put_slice(&key);
-                }
-            }
-
-            bytes.put_slice(&options_bytes);
-        } else if config.route_order == i {
-            bytes.put_slice(&route);
-        } else if config.payload_order == i {
-            bytes.put_slice(&payload);
-        }
-    }
-
-    let req = framer.decode(&mut bytes).unwrap().unwrap();
-
-    assert_eq!(req, original_req);
+    assert_eq!(actual_first, first);
+    assert_eq!(actual_second, second);
+    assert!(src.is_empty());
 }
 
 #[test]
-fn decode_big_request_with_another_header_config_and_another_POR_and_another_big_bytes_config() {
-    let mut config = FramerConfig::default();
-    config.header_length = 67;
-    config.opcode_pos = 4;
-    config.options_count_pos = 13;
-    config.version_pos = 7;
-    config.route_len_pos = 14;
-    config.payload_order = 1;
-    config.route_order = 2;
-    config.options_order = 3;
-    config.big_bytes_config.req_id_order = 1;
-    config.big_bytes_config.options_len_order = 3;
-    config.big_bytes_config.payload_len_order = 2;
-    let mut framer = Framer::new(Arc::new(RwLock::new(config.clone()))).unwrap();
+fn decoder_preserves_version_field() {
+    let config = FramerConfig::default();
+    let mut expected = sample_request();
+    expected.headers.version = 0x7f;
 
-    let mut rng = rand::rng();
-    let opts_count = rng.random_range((u8::MIN)..=(u8::MAX));
-    let mut options = Vec::with_capacity(opts_count as usize);
+    let mut src = encode_request_frame(&config, &expected);
+    let mut framer = new_framer(&config);
+    let actual = framer.decode(&mut src).unwrap().unwrap();
 
-    for i in 1..=opts_count {
-        let key = format!("key{i}");
-        let value = format!("value{i}");
+    assert_eq!(actual.headers.version, 0x7f);
+    assert_eq!(actual, expected);
+}
 
-        options.push((Bytes::from(key), Bytes::from(value)));
-    }
+#[test]
+fn decoder_rejects_options_count_that_does_not_match_option_data() {
+    let config = FramerConfig::default();
+    let mut malformed = sample_request();
+    malformed.options.clear();
+    malformed.headers.options_count = 1;
+    malformed.headers.options_len = 0;
 
-    let route = Bytes::from("ROUTE");
-    let opts_len: usize = options
-        .clone()
-        .iter()
-        .map(|(key, value)| key.len() + value.len() + 4)
-        .sum();
+    let mut src = encode_request_frame(&config, &malformed);
+    let mut framer = new_framer(&config);
 
-    let max_payload = (config.max_message_length as usize)
-        .saturating_sub(config.header_length as usize + opts_len + route.len());
-
-    let payload_len = rng.random_range(0..=max_payload.min(1_000_000));
-    let payload = BytesMut::zeroed(payload_len as usize);
-    let header = RequestHeaders {
-        opcode: RequestOpcode::Once,
-        options_count: options.len() as u8,
-        options_len: opts_len as u32,
-        payload_len: payload.len() as u32,
-        req_id: 25,
-        route_len: route.len() as u8,
-        version: MMA_VERSION,
-    };
-    let original_req = Request {
-        headers: header.clone(),
-        options: options.clone(),
-        payload: payload.clone().freeze(),
-        route: route.clone(),
-    };
-
-    let mut bytes = BytesMut::new();
-
-    bytes.resize(config.header_length as usize, 0);
-    bytes[(config.version_pos - 1) as usize] = header.version;
-    bytes[(config.opcode_pos - 1) as usize] = header.opcode as u8;
-    bytes[(config.route_len_pos - 1) as usize] = header.route_len;
-    bytes[(config.options_count_pos - 1) as usize] = header.options_count;
-
-    encode_big_bytes(
-        &mut bytes,
-        0,
-        config.header_length,
-        &config.big_bytes_config,
-        (header.options_len, header.payload_len, header.req_id),
-    );
-
-    for i in 1..=3 {
-        if config.options_order == i {
-            let mut options_bytes = BytesMut::new();
-
-            for (key, value) in options.clone() {
-                options_bytes.put_u16(key.len() as u16);
-                options_bytes.put_u16(value.len() as u16);
-
-                if config.options_key_first {
-                    options_bytes.put_slice(&key);
-                    options_bytes.put_slice(&value);
-                } else {
-                    options_bytes.put_slice(&value);
-                    options_bytes.put_slice(&key);
-                }
-            }
-
-            bytes.put_slice(&options_bytes);
-        } else if config.route_order == i {
-            bytes.put_slice(&route);
-        } else if config.payload_order == i {
-            bytes.put_slice(&payload);
-        }
-    }
-
-    let req = framer.decode(&mut bytes).unwrap().unwrap();
-
-    assert_eq!(req, original_req);
+    assert!(matches!(
+        framer.decode(&mut src),
+        Err(ProtocolError::InvalidFrame { .. })
+    ));
 }

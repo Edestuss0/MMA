@@ -1,13 +1,6 @@
 #![allow(non_camel_case_types)]
 
-//! Unified ABI 3 for MMA.
-//!
-//! There is one callback-scoped request descriptor (`MMA_RequestInfo`).
-//! Route requests receive a callback-scoped completion token; channel and
-//! lifecycle callbacks receive the same request descriptor without a token.
-//! The retained-request API and the previous split callback API are removed.
-
-use crate::config::config::{BigBytesConfig, Config, FramerConfig, TlsConfig};
+use crate::config::config::{BigBytesConfig, BodyOrder, Config, FramerConfig, TlsConfig};
 use crate::core::commands::{Request, Response, ResponseOpcode};
 use crate::core::handle::ServerHandle;
 use crate::core::router::Router;
@@ -31,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 // ABI version and status codes
 // ============================================================
 
-const MMA_ABI_VERSION: u32 = 3;
+const MMA_ABI_VERSION: u32 = 4;
 
 pub const MMA_OK: i32 = 0;
 pub const MMA_INVALID_ARGUMENT: i32 = -1;
@@ -138,50 +131,52 @@ pub struct MMA_TLSConfig {
 #[derive(Clone, Copy)]
 pub struct MMA_ServerConfig {
     pub bind_ip: *const c_char,
-    pub port: u16,
-    pub max_batch: u32,
-    pub max_in_flight: u32,
-    pub framer: MMA_FramerConfig,
-    pub max_connections: u32,
+    pub tls_config: *const MMA_TLSConfig,
     pub drain_timeout_ms: u64,
     pub shutdown_grace_ms: u64,
     pub request_timeout_ms: u64,
     pub write_timeout_ms: u64,
     pub socket_backoff_us: u64,
-    pub tls_config: *const MMA_TLSConfig,
+    pub framer: MMA_FramerConfig,
+    pub max_batch: u32,
+    pub max_in_flight: u32,
+    pub max_connections: u32,
+    pub port: u16,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct MMA_OptionInfo {
     pub key: *const u8,
-    pub key_len: usize,
     pub value: *const u8,
-    pub value_len: usize,
+    pub key_len: u16,
+    pub value_len: u16,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct MMA_RequestInfo {
     pub route: *const u8,
-    pub route_len: usize,
+    pub payload: *const u8,
+    pub options: *const MMA_OptionInfo,
+    pub payload_len: u32,
+    pub request_id: u32,
+    pub route_len: u8,
     pub opcode: u8,
     pub version: u8,
-    pub request_id: u32,
-    pub payload: *const u8,
-    pub payload_len: usize,
-    pub options: *const MMA_OptionInfo,
-    pub options_count: usize,
+    pub options_count: u8,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct MMA_ResponseInfo {
-    pub opcode: u8,
+    pub route: *const u8,
     pub payload: *const u8,
-    pub payload_len: usize,
     pub options: *const MMA_OptionInfo,
-    pub options_count: usize,
+    pub payload_len: u32,
+    pub opcode: u8,
+    pub route_len: u8,
+    pub options_count: u8,
 }
 
 /* Opaque. Valid only while its route callback is executing. */
@@ -293,14 +288,27 @@ fn framer_config_from_c(config: MMA_FramerConfig) -> Option<FramerConfig> {
     if config.options_key_first > 1 {
         return None;
     }
+    let body_order = match (
+        config.route_order,
+        config.payload_order,
+        config.options_order,
+    ) {
+        (1, 2, 3) => BodyOrder::RoutePayloadOptions,
+        (1, 3, 2) => BodyOrder::RouteOptionsPayload,
+        (2, 1, 3) => BodyOrder::PayloadRouteOptions,
+        (2, 3, 1) => BodyOrder::OptionsRoutePayload,
+        (3, 1, 2) => BodyOrder::PayloadOptionsRoute,
+        (3, 2, 1) => BodyOrder::OptionsPayloadRoute,
+        _ => {
+            return None;
+        }
+    };
     Some(FramerConfig {
         max_message_length: config.max_message_length,
         opcode_pos: config.opcode_pos,
         version_pos: config.version_pos,
         route_len_pos: config.route_len_pos,
-        route_order: config.route_order,
-        payload_order: config.payload_order,
-        options_order: config.options_order,
+        body_order: body_order,
         options_count_pos: config.options_count_pos,
         options_key_first: config.options_key_first != 0,
         header_length: config.header_length,
@@ -313,14 +321,22 @@ fn framer_config_from_c(config: MMA_FramerConfig) -> Option<FramerConfig> {
 }
 
 fn framer_config_to_c(config: &FramerConfig) -> MMA_FramerConfig {
+    let (route, payload, options) = match config.body_order {
+        BodyOrder::RoutePayloadOptions => (1, 2, 3),
+        BodyOrder::RouteOptionsPayload => (1, 3, 2),
+        BodyOrder::PayloadRouteOptions => (2, 1, 3),
+        BodyOrder::OptionsRoutePayload => (2, 3, 1),
+        BodyOrder::PayloadOptionsRoute => (3, 1, 2),
+        BodyOrder::OptionsPayloadRoute => (3, 2, 1),
+    };
     MMA_FramerConfig {
         max_message_length: config.max_message_length,
         opcode_pos: config.opcode_pos,
         version_pos: config.version_pos,
         route_len_pos: config.route_len_pos,
-        route_order: config.route_order,
-        payload_order: config.payload_order,
-        options_order: config.options_order,
+        route_order: route,
+        payload_order: payload,
+        options_order: options,
         options_count_pos: config.options_count_pos,
         options_key_first: u8::from(config.options_key_first),
         header_length: config.header_length,
@@ -380,13 +396,13 @@ fn config_from_c(config: &MMA_ServerConfig) -> Option<Config> {
 // Request descriptor construction
 // ============================================================
 
-fn option_info(option: &(Bytes, Bytes)) -> MMA_OptionInfo {
-    MMA_OptionInfo {
+fn option_info(option: &(Bytes, Bytes)) -> Result<MMA_OptionInfo, i32> {
+    Ok(MMA_OptionInfo {
         key: option.0.as_ptr(),
-        key_len: option.0.len(),
         value: option.1.as_ptr(),
-        value_len: option.1.len(),
-    }
+        key_len: u16::try_from(option.0.len()).map_err(|_| MMA_INVALID_ARGUMENT)?,
+        value_len: u16::try_from(option.1.len()).map_err(|_| MMA_INVALID_ARGUMENT)?,
+    })
 }
 
 /*
@@ -398,49 +414,56 @@ fn with_request_info<R>(
     request: &Request,
     callback: impl FnOnce(&MMA_RequestInfo) -> R,
 ) -> Result<R, i32> {
+    let route_len = u8::try_from(request.route.len()).map_err(|_| MMA_INVALID_ARGUMENT)?;
+    let payload_len = u32::try_from(request.payload.len()).map_err(|_| MMA_INVALID_ARGUMENT)?;
+    let options_count = u8::try_from(request.options.len()).map_err(|_| MMA_INVALID_ARGUMENT)?;
+
     let make_info = |options: *const MMA_OptionInfo| MMA_RequestInfo {
         route: request.route.as_ptr(),
-        route_len: request.route.len(),
+        payload: request.payload.as_ptr(),
+        options,
+        payload_len,
+        request_id: request.headers.req_id,
+        route_len,
         opcode: request.headers.opcode as u8,
         version: request.headers.version,
-        request_id: request.headers.req_id,
-        payload: request.payload.as_ptr(),
-        payload_len: request.payload.len(),
-        options,
-        options_count: request.options.len(),
+        options_count,
     };
 
-    if request.options.len() > u8::MAX as usize {
-        return Err(MMA_INVALID_ARGUMENT);
-    }
-    if request.options.is_empty() {
+    if options_count == 0 {
         return Ok(callback(&make_info(ptr::null())));
     }
-    if request.options.len() <= 8 {
-        let mut inline = [MMA_OptionInfo {
+
+    if options_count <= 8 {
+        let empty = MMA_OptionInfo {
             key: ptr::null(),
-            key_len: 0,
             value: ptr::null(),
+            key_len: 0,
             value_len: 0,
-        }; 8];
+        };
+        let mut inline = [empty; 8];
+
         for (slot, option) in inline.iter_mut().zip(request.options.iter()) {
-            *slot = option_info(option);
+            *slot = option_info(option)?;
         }
+
         let info = make_info(inline.as_ptr());
         return Ok(callback(&info));
     }
 
     let mut storage = MaybeUninit::<[MMA_OptionInfo; u8::MAX as usize]>::uninit();
     let options_ptr = storage.as_mut_ptr().cast::<MMA_OptionInfo>();
+
     for (index, option) in request.options.iter().enumerate() {
-        // SAFETY: index is below 255 and this slot is initialized exactly once.
-        unsafe { options_ptr.add(index).write(option_info(option)) };
+        let descriptor = option_info(option)?;
+        // SAFETY: index is below 255 and each exposed slot is initialized once.
+        unsafe { options_ptr.add(index).write(descriptor) };
     }
+
     let info = make_info(options_ptr);
     // Only the initialized prefix is exposed to the callback.
     Ok(callback(&info))
 }
-
 // ============================================================
 // Response construction from a borrowed descriptor
 // ============================================================
@@ -451,68 +474,81 @@ fn response_from_info(
     reusable_payload: Option<&Bytes>,
 ) -> Result<Response, i32> {
     let opcode = ResponseOpcode::from_number(info.opcode).ok_or(MMA_INVALID_ARGUMENT)?;
-    if !valid_slice(info.payload, info.payload_len)
-        || info.options_count > u8::MAX as usize
-        || !valid_slice(info.options, info.options_count)
+    let route_len = usize::from(info.route_len);
+    let payload_len = usize::try_from(info.payload_len).map_err(|_| MMA_INVALID_ARGUMENT)?;
+    let options_count = usize::from(info.options_count);
+
+    if !valid_slice(info.route, route_len)
+        || !valid_slice(info.payload, payload_len)
+        || !valid_slice(info.options, options_count)
     {
         return Err(MMA_INVALID_ARGUMENT);
     }
 
-    let mut response = Response::new(request_id);
+    let route = if route_len == 0 {
+        Bytes::new()
+    } else {
+        Bytes::copy_from_slice(unsafe { raw_slice(info.route, route_len) })
+    };
+
+    let mut response = Response::new(request_id, route);
     response.headers.opcode = opcode;
 
-    if info.payload_len == 0 {
+    if payload_len == 0 {
         response.payload = Bytes::new();
     } else if let Some(original) = reusable_payload {
-        if original.len() == info.payload_len && original.as_ptr() == info.payload {
+        if original.len() == payload_len && original.as_ptr() == info.payload {
             // Exact ECHO: share the original Rust Bytes allocation.
             response.payload = original.clone();
         } else {
             response.payload =
-                Bytes::copy_from_slice(unsafe { raw_slice(info.payload, info.payload_len) });
+                Bytes::copy_from_slice(unsafe { raw_slice(info.payload, payload_len) });
         }
     } else {
-        response.payload =
-            Bytes::copy_from_slice(unsafe { raw_slice(info.payload, info.payload_len) });
+        response.payload = Bytes::copy_from_slice(unsafe { raw_slice(info.payload, payload_len) });
     }
 
-    if info.options_count != 0 {
-        let options = unsafe { raw_slice(info.options, info.options_count) };
+    if options_count != 0 {
+        let options = unsafe { raw_slice(info.options, options_count) };
         let mut total_bytes = 0usize;
+
         for option in options {
-            if option.key_len == 0
-                || option.value_len == 0
-                || option.key_len > u16::MAX as usize
-                || option.value_len > u16::MAX as usize
-                || !valid_slice(option.key, option.key_len)
-                || !valid_slice(option.value, option.value_len)
+            let key_len = usize::from(option.key_len);
+            let value_len = usize::from(option.value_len);
+
+            if key_len == 0
+                || value_len == 0
+                || !valid_slice(option.key, key_len)
+                || !valid_slice(option.value, value_len)
             {
                 return Err(MMA_INVALID_ARGUMENT);
             }
+
             total_bytes = total_bytes
-                .checked_add(option.key_len)
-                .and_then(|size| size.checked_add(option.value_len))
+                .checked_add(key_len)
+                .and_then(|size| size.checked_add(value_len))
                 .ok_or(MMA_INVALID_ARGUMENT)?;
         }
 
         let mut arena = BytesMut::with_capacity(total_bytes);
         for option in options {
-            arena.extend_from_slice(unsafe { raw_slice(option.key, option.key_len) });
-            arena.extend_from_slice(unsafe { raw_slice(option.value, option.value_len) });
+            let key_len = usize::from(option.key_len);
+            let value_len = usize::from(option.value_len);
+            arena.extend_from_slice(unsafe { raw_slice(option.key, key_len) });
+            arena.extend_from_slice(unsafe { raw_slice(option.value, value_len) });
         }
 
         let mut bytes = arena.freeze();
-        response.options.reserve(info.options_count);
+        response.options.reserve(options_count);
         for option in options {
-            let key = bytes.split_to(option.key_len);
-            let value = bytes.split_to(option.value_len);
+            let key = bytes.split_to(usize::from(option.key_len));
+            let value = bytes.split_to(usize::from(option.value_len));
             response.options.push((key, value));
         }
     }
 
     Ok(response)
 }
-
 // ============================================================
 // Unified callback invocation
 // ============================================================
@@ -523,6 +559,7 @@ fn invoke_route(
     user_data: usize,
 ) -> Response {
     let request_id = request.headers.req_id;
+    let route = request.route.clone();
     let state = RequestCompletionState {
         request,
         response: UnsafeCell::new(None),
@@ -539,12 +576,12 @@ fn invoke_route(
     });
 
     if callback_result.is_err() {
-        return Response::internal_error(request_id);
+        return Response::internal_error(request_id, route);
     }
 
     // Request data and the completion token are invalid after this point.
     let response = unsafe { (&mut *state.response.get()).take() };
-    response.unwrap_or_else(|| Response::internal_error(request_id))
+    response.unwrap_or_else(|| Response::internal_error(request_id, route))
 }
 
 fn invoke_channel(
@@ -1092,25 +1129,80 @@ pub unsafe extern "C" fn mma_server_destroy(server: *mut MMA_Server) {
 #[cfg(all(test, target_pointer_width = "64"))]
 mod abi_layout_tests {
     use super::*;
-    use std::mem::{offset_of, size_of};
+    use std::mem::{align_of, offset_of, size_of};
 
     #[test]
-    fn c_abi_struct_sizes_match_header() {
+    fn c_abi_struct_sizes_and_alignments_match_header() {
         assert_eq!(size_of::<MMA_BigBytesConfig>(), 3);
+        assert_eq!(align_of::<MMA_BigBytesConfig>(), 1);
+
         assert_eq!(size_of::<MMA_FramerConfig>(), 16);
+        assert_eq!(align_of::<MMA_FramerConfig>(), 4);
+
         assert_eq!(size_of::<MMA_TLSConfig>(), 24);
-        assert_eq!(size_of::<MMA_OptionInfo>(), 32);
-        assert_eq!(size_of::<MMA_RequestInfo>(), 56);
-        assert_eq!(size_of::<MMA_ResponseInfo>(), 40);
+        assert_eq!(align_of::<MMA_TLSConfig>(), 8);
+
         assert_eq!(size_of::<MMA_ServerConfig>(), 88);
+        assert_eq!(align_of::<MMA_ServerConfig>(), 8);
+
+        assert_eq!(size_of::<MMA_OptionInfo>(), 24);
+        assert_eq!(align_of::<MMA_OptionInfo>(), 8);
+
+        assert_eq!(size_of::<MMA_RequestInfo>(), 40);
+        assert_eq!(align_of::<MMA_RequestInfo>(), 8);
+
+        assert_eq!(size_of::<MMA_ResponseInfo>(), 32);
+        assert_eq!(align_of::<MMA_ResponseInfo>(), 8);
     }
 
     #[test]
-    fn c_abi_struct_offsets_match_header() {
-        assert_eq!(offset_of!(MMA_RequestInfo, request_id), 20);
-        assert_eq!(offset_of!(MMA_RequestInfo, payload), 24);
-        assert_eq!(offset_of!(MMA_RequestInfo, options), 40);
-        assert_eq!(offset_of!(MMA_ResponseInfo, options), 24);
-        assert_eq!(offset_of!(MMA_ServerConfig, tls_config), 80);
+    fn c_abi_field_offsets_match_header() {
+        assert_eq!(offset_of!(MMA_BigBytesConfig, options_len_order), 0);
+        assert_eq!(offset_of!(MMA_BigBytesConfig, payload_len_order), 1);
+        assert_eq!(offset_of!(MMA_BigBytesConfig, req_id_order), 2);
+
+        assert_eq!(offset_of!(MMA_FramerConfig, max_message_length), 0);
+        assert_eq!(offset_of!(MMA_FramerConfig, opcode_pos), 4);
+        assert_eq!(offset_of!(MMA_FramerConfig, big_bytes_config), 13);
+
+        assert_eq!(offset_of!(MMA_TLSConfig, tls_certificate_path), 0);
+        assert_eq!(offset_of!(MMA_TLSConfig, tls_key_path), 8);
+        assert_eq!(offset_of!(MMA_TLSConfig, tls_handshake_timeout), 16);
+
+        assert_eq!(offset_of!(MMA_ServerConfig, bind_ip), 0);
+        assert_eq!(offset_of!(MMA_ServerConfig, tls_config), 8);
+        assert_eq!(offset_of!(MMA_ServerConfig, drain_timeout_ms), 16);
+        assert_eq!(offset_of!(MMA_ServerConfig, shutdown_grace_ms), 24);
+        assert_eq!(offset_of!(MMA_ServerConfig, request_timeout_ms), 32);
+        assert_eq!(offset_of!(MMA_ServerConfig, write_timeout_ms), 40);
+        assert_eq!(offset_of!(MMA_ServerConfig, socket_backoff_us), 48);
+        assert_eq!(offset_of!(MMA_ServerConfig, framer), 56);
+        assert_eq!(offset_of!(MMA_ServerConfig, max_batch), 72);
+        assert_eq!(offset_of!(MMA_ServerConfig, max_in_flight), 76);
+        assert_eq!(offset_of!(MMA_ServerConfig, max_connections), 80);
+        assert_eq!(offset_of!(MMA_ServerConfig, port), 84);
+
+        assert_eq!(offset_of!(MMA_OptionInfo, key), 0);
+        assert_eq!(offset_of!(MMA_OptionInfo, value), 8);
+        assert_eq!(offset_of!(MMA_OptionInfo, key_len), 16);
+        assert_eq!(offset_of!(MMA_OptionInfo, value_len), 18);
+
+        assert_eq!(offset_of!(MMA_RequestInfo, route), 0);
+        assert_eq!(offset_of!(MMA_RequestInfo, payload), 8);
+        assert_eq!(offset_of!(MMA_RequestInfo, options), 16);
+        assert_eq!(offset_of!(MMA_RequestInfo, payload_len), 24);
+        assert_eq!(offset_of!(MMA_RequestInfo, request_id), 28);
+        assert_eq!(offset_of!(MMA_RequestInfo, route_len), 32);
+        assert_eq!(offset_of!(MMA_RequestInfo, opcode), 33);
+        assert_eq!(offset_of!(MMA_RequestInfo, version), 34);
+        assert_eq!(offset_of!(MMA_RequestInfo, options_count), 35);
+
+        assert_eq!(offset_of!(MMA_ResponseInfo, route), 0);
+        assert_eq!(offset_of!(MMA_ResponseInfo, payload), 8);
+        assert_eq!(offset_of!(MMA_ResponseInfo, options), 16);
+        assert_eq!(offset_of!(MMA_ResponseInfo, payload_len), 24);
+        assert_eq!(offset_of!(MMA_ResponseInfo, opcode), 28);
+        assert_eq!(offset_of!(MMA_ResponseInfo, route_len), 29);
+        assert_eq!(offset_of!(MMA_ResponseInfo, options_count), 30);
     }
 }

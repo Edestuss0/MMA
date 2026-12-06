@@ -156,6 +156,7 @@ pub async fn serve_connection<S, F, T>(
 
                 let tx = tx.clone();
                 let req_id = cmd.headers.req_id;
+                let route = cmd.route.clone();
                 let request_timeout = config.request_timeout;
                 let context = context.clone();
                 if context.socket_status.load(Ordering::Acquire) == SocketStatus::Fresh.to_u64() {
@@ -186,7 +187,8 @@ pub async fn serve_connection<S, F, T>(
                                             }
                                         }
                                         Err(_) => {
-                                            if let Err(e) = tx.send(Response::timeout(req_id)).await
+                                            if let Err(e) =
+                                                tx.send(Response::timeout(req_id, route)).await
                                             {
                                                 eprintln!("{e}");
                                             }
@@ -197,7 +199,7 @@ pub async fn serve_connection<S, F, T>(
                         },
                         Err(_) => {
                             context.rollback_channel().await;
-                            if let Err(e) = tx.send(Response::timeout(req_id)).await {
+                            if let Err(e) = tx.send(Response::timeout(req_id, route)).await {
                                 eprintln!("Cannot send timeout response: {e}");
                             }
                         }
@@ -216,7 +218,7 @@ pub async fn serve_connection<S, F, T>(
                             }
                         }
                         Err(_) => {
-                            if let Err(e) = tx.send(Response::timeout(req_id)).await {
+                            if let Err(e) = tx.send(Response::timeout(req_id, route)).await {
                                 eprintln!("{e}");
                             }
                         }
@@ -245,6 +247,7 @@ pub async fn serve_connection<S, F, T>(
                     .send(Response::bad_request(
                         req_id,
                         Some(Bytes::from(error.to_string())),
+                        None,
                     ))
                     .await
                 {

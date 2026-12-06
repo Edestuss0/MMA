@@ -1,6 +1,8 @@
 use std::sync::{Arc, RwLock};
 
-use crate::config::config::{BigBytesConfig, ConfigError, FramerConfig, RESERVED_SUFFIX};
+use crate::config::config::{
+    BigBytesConfig, BodyOrder, ConfigError, FramerConfig, RESERVED_SUFFIX,
+};
 pub(crate) use crate::core::commands::{
     ProtocolError, Request, RequestHeaders, RequestOpcode, Response, ResponseHeaders,
 };
@@ -30,104 +32,160 @@ impl Encoder<Response> for Framer {
     type Error = ProtocolError;
 
     fn encode(&mut self, item: Response, dst: &mut BytesMut) -> Result<(), Self::Error> {
-        if item.options.len() > u8::MAX as usize {
-            return Err(ProtocolError::InvalidFrame {
-                message: "Too many options",
-                req_id: None,
-            });
-        }
-
-        let config = match &self.cached_config {
-            Some(config) => config.clone(),
-            None => self
-                .config
-                .read()
-                .expect("Framer config lock poisoned")
-                .clone(),
-        };
-
-        let hlen = config.header_length as usize;
         let frame_start = dst.len();
-        let estimated_len = hlen
-            .checked_add(item.payload.len())
-            .ok_or(ProtocolError::MessageTooLarge {
-                message: 0,
-                req_id: None,
-            })?
-            .checked_add(
-                item.options
-                    .iter()
-                    .map(|(k, v)| 4 + k.len() + v.len())
-                    .sum::<usize>(),
-            )
-            .ok_or(ProtocolError::MessageTooLarge {
-                message: 0,
-                req_id: None,
-            })?;
-        dst.reserve(estimated_len);
-        dst.resize(frame_start + hlen, 0);
 
-        let option_length;
+        let result = (|| {
+            let config = match &self.cached_config {
+                Some(config) => config.clone(),
+                None => self
+                    .config
+                    .read()
+                    .expect("Framer config lock poisoned")
+                    .clone(),
+            };
 
-        if config.payload_order > config.options_order {
-            option_length =
-                match encode_options(&item.options, &config, dst, Some(item.headers.req_id)) {
-                    Ok(len) => len,
-                    Err(e) => {
-                        dst.truncate(frame_start);
-                        return Err(e);
+            let route_len =
+                u8::try_from(item.route.len()).map_err(|_| ProtocolError::InvalidFrame {
+                    message: "Route too large",
+                    req_id: Some(item.headers.req_id),
+                })?;
+
+            let payload_len =
+                u32::try_from(item.payload.len()).map_err(|_| ProtocolError::InvalidFrame {
+                    message: "Payload too large",
+                    req_id: Some(item.headers.req_id),
+                })?;
+
+            let options_count =
+                u8::try_from(item.options.len()).map_err(|_| ProtocolError::InvalidFrame {
+                    message: "Too many options",
+                    req_id: Some(item.headers.req_id),
+                })?;
+
+            let options_size = item
+                .options
+                .iter()
+                .try_fold(0usize, |total, (key, value)| {
+                    if key.is_empty() || value.is_empty() {
+                        return Err(ProtocolError::InvalidFrame {
+                            message: "Option can't be empty",
+                            req_id: Some(item.headers.req_id),
+                        });
                     }
-                };
-            dst.put_slice(&item.payload);
-        } else {
-            dst.put_slice(&item.payload);
 
-            option_length =
-                match encode_options(&item.options, &config, dst, Some(item.headers.req_id)) {
-                    Ok(len) => len,
-                    Err(e) => {
-                        dst.truncate(frame_start);
-                        return Err(e);
+                    if key.len() > u16::MAX as usize || value.len() > u16::MAX as usize {
+                        return Err(ProtocolError::InvalidFrame {
+                            message: "Option too large",
+                            req_id: Some(item.headers.req_id),
+                        });
                     }
-                };
-        }
 
-        let body_length = item
-            .payload
-            .len()
-            .checked_add(option_length as usize)
-            .ok_or(ProtocolError::InvalidFrame {
-                message: "Frame length overflow",
-                req_id: Some(item.headers.req_id),
-            })?;
+                    total
+                        .checked_add(4)
+                        .and_then(|len| len.checked_add(key.len()))
+                        .and_then(|len| len.checked_add(value.len()))
+                        .ok_or(ProtocolError::InvalidFrame {
+                            message: "Options length overflow",
+                            req_id: Some(item.headers.req_id),
+                        })
+                })?;
 
-        if body_length > config.max_message_length as usize {
-            dst.truncate(frame_start);
-            return Err(ProtocolError::MessageTooLarge {
-                message: body_length,
-                req_id: None,
-            });
-        }
+            let options_len =
+                u32::try_from(options_size).map_err(|_| ProtocolError::InvalidFrame {
+                    message: "Options too large",
+                    req_id: Some(item.headers.req_id),
+                })?;
 
-        match encode_headers(
-            &item.headers,
-            item.options.len() as u8,
-            option_length,
-            item.payload.len() as u32,
-            &config,
-            dst,
-            frame_start,
-        ) {
-            Ok(()) => {}
-            Err(e) => {
-                return {
-                    dst.truncate(frame_start);
-                    Err(e)
-                };
+            let body_length = item
+                .route
+                .len()
+                .checked_add(item.payload.len())
+                .and_then(|len| len.checked_add(options_size))
+                .ok_or(ProtocolError::InvalidFrame {
+                    message: "Frame length overflow",
+                    req_id: Some(item.headers.req_id),
+                })?;
+
+            if body_length > config.max_message_length as usize {
+                return Err(ProtocolError::MessageTooLarge {
+                    message: body_length,
+                    req_id: Some(item.headers.req_id),
+                });
             }
+
+            let header_length = config.header_length as usize;
+
+            let frame_length =
+                header_length
+                    .checked_add(body_length)
+                    .ok_or(ProtocolError::InvalidFrame {
+                        message: "Frame length overflow",
+                        req_id: Some(item.headers.req_id),
+                    })?;
+
+            let header_end =
+                frame_start
+                    .checked_add(header_length)
+                    .ok_or(ProtocolError::InvalidFrame {
+                        message: "Header position overflow",
+                        req_id: Some(item.headers.req_id),
+                    })?;
+
+            dst.reserve(frame_length);
+            dst.resize(header_end, 0);
+
+            match &config.body_order {
+                BodyOrder::OptionsPayloadRoute => {
+                    encode_options(&item.options, &config, dst, Some(item.headers.req_id))?;
+                    dst.put_slice(&item.payload);
+                    dst.put_slice(&item.route);
+                }
+                BodyOrder::OptionsRoutePayload => {
+                    encode_options(&item.options, &config, dst, Some(item.headers.req_id))?;
+                    dst.put_slice(&item.route);
+                    dst.put_slice(&item.payload);
+                }
+                BodyOrder::PayloadOptionsRoute => {
+                    dst.put_slice(&item.payload);
+                    encode_options(&item.options, &config, dst, Some(item.headers.req_id))?;
+                    dst.put_slice(&item.route);
+                }
+                BodyOrder::PayloadRouteOptions => {
+                    dst.put_slice(&item.payload);
+                    dst.put_slice(&item.route);
+                    encode_options(&item.options, &config, dst, Some(item.headers.req_id))?;
+                }
+                BodyOrder::RouteOptionsPayload => {
+                    dst.put_slice(&item.route);
+                    encode_options(&item.options, &config, dst, Some(item.headers.req_id))?;
+                    dst.put_slice(&item.payload);
+                }
+                BodyOrder::RoutePayloadOptions => {
+                    dst.put_slice(&item.route);
+                    dst.put_slice(&item.payload);
+                    encode_options(&item.options, &config, dst, Some(item.headers.req_id))?;
+                }
+            };
+
+            encode_headers(
+                &item.headers,
+                options_count,
+                options_len,
+                payload_len,
+                &config,
+                dst,
+                frame_start,
+                route_len,
+            )?;
+
+            Ok(())
+        })();
+
+        if result.is_err() {
+            dst.truncate(frame_start);
         }
 
-        Ok(())
+        result
     }
 }
 
@@ -160,6 +218,18 @@ impl Decoder for Framer {
             },
         };
 
+        let count = headers.options_count as usize;
+        let options_len = headers.options_len as usize;
+
+        if (count == 0 && options_len != 0)
+            || (count != 0 && options_len < count * MIN_OPTION_LENGTH)
+        {
+            return Err(ProtocolError::InvalidFrame {
+                message: "Invalid options format",
+                req_id: Some(headers.req_id),
+            });
+        }
+
         let body_len = (headers.payload_len as usize)
             .checked_add(headers.route_len as usize)
             .and_then(|v| v.checked_add(headers.options_len as usize))
@@ -190,20 +260,48 @@ impl Decoder for Framer {
         self.cached_header = None;
         self.cached_config = None;
 
-        let _hdr = src.split_to(config.header_length as usize);
+        src.advance(config.header_length as usize);
 
-        let mut payload = Bytes::new();
-        let mut route = Bytes::new();
-        let mut options: Vec<(Bytes, Bytes)> = Vec::with_capacity(headers.options_count as usize);
+        let payload: Bytes;
+        let route: Bytes;
+        let options: Vec<(Bytes, Bytes)>;
 
-        for i in 1..=3 {
-            if config.options_order == i {
+        match &config.body_order {
+            BodyOrder::OptionsPayloadRoute => {
                 let option_bytes = src.split_to(headers.options_len as usize);
                 options = decode_options(option_bytes, &config, &headers, Some(headers.req_id))?;
-            } else if config.route_order == i {
-                route = src.split_to(headers.route_len as usize).freeze();
-            } else if config.payload_order == i {
                 payload = src.split_to(headers.payload_len as usize).freeze();
+                route = src.split_to(headers.route_len as usize).freeze();
+            }
+            BodyOrder::OptionsRoutePayload => {
+                let option_bytes = src.split_to(headers.options_len as usize);
+                options = decode_options(option_bytes, &config, &headers, Some(headers.req_id))?;
+                route = src.split_to(headers.route_len as usize).freeze();
+                payload = src.split_to(headers.payload_len as usize).freeze();
+            }
+            BodyOrder::PayloadOptionsRoute => {
+                payload = src.split_to(headers.payload_len as usize).freeze();
+                let option_bytes = src.split_to(headers.options_len as usize);
+                options = decode_options(option_bytes, &config, &headers, Some(headers.req_id))?;
+                route = src.split_to(headers.route_len as usize).freeze();
+            }
+            BodyOrder::PayloadRouteOptions => {
+                payload = src.split_to(headers.payload_len as usize).freeze();
+                route = src.split_to(headers.route_len as usize).freeze();
+                let option_bytes = src.split_to(headers.options_len as usize);
+                options = decode_options(option_bytes, &config, &headers, Some(headers.req_id))?;
+            }
+            BodyOrder::RouteOptionsPayload => {
+                route = src.split_to(headers.route_len as usize).freeze();
+                let option_bytes = src.split_to(headers.options_len as usize);
+                options = decode_options(option_bytes, &config, &headers, Some(headers.req_id))?;
+                payload = src.split_to(headers.payload_len as usize).freeze();
+            }
+            BodyOrder::RoutePayloadOptions => {
+                route = src.split_to(headers.route_len as usize).freeze();
+                payload = src.split_to(headers.payload_len as usize).freeze();
+                let option_bytes = src.split_to(headers.options_len as usize);
+                options = decode_options(option_bytes, &config, &headers, Some(headers.req_id))?;
             }
         }
 
@@ -219,41 +317,58 @@ impl Decoder for Framer {
 const MIN_OPTION_LENGTH: usize = 2 + 2 + 1 + 1;
 
 fn encode_options(
-    options: &Vec<(Bytes, Bytes)>,
+    options: &[(Bytes, Bytes)],
     config: &FramerConfig,
     dst: &mut BytesMut,
     req_id: Option<u32>,
-) -> Result<u32, ProtocolError> {
-    let start = dst.len();
+) -> Result<(), ProtocolError> {
+    if config.options_key_first {
+        for (key, value) in options {
+            if key.is_empty() || value.is_empty() {
+                return Err(ProtocolError::InvalidFrame {
+                    message: "Option can't be empty",
+                    req_id,
+                });
+            }
 
-    for (key, value) in options {
-        if key.is_empty() || value.is_empty() {
-            return Err(ProtocolError::InvalidFrame {
-                message: "Option can't be empty",
-                req_id,
-            });
-        }
+            if key.len() > u16::MAX as usize || value.len() > u16::MAX as usize {
+                return Err(ProtocolError::InvalidFrame {
+                    message: "Option too large",
+                    req_id,
+                });
+            }
 
-        if key.len() > u16::MAX as usize || value.len() > u16::MAX as usize {
-            return Err(ProtocolError::InvalidFrame {
-                message: "Option too large",
-                req_id,
-            });
-        }
+            dst.put_u16(key.len() as u16);
+            dst.put_u16(value.len() as u16);
 
-        dst.put_u16(key.len() as u16);
-        dst.put_u16(value.len() as u16);
-
-        if config.options_key_first {
             dst.put_slice(key);
             dst.put_slice(value);
-        } else {
+        }
+    } else {
+        for (key, value) in options {
+            if key.is_empty() || value.is_empty() {
+                return Err(ProtocolError::InvalidFrame {
+                    message: "Option can't be empty",
+                    req_id,
+                });
+            }
+
+            if key.len() > u16::MAX as usize || value.len() > u16::MAX as usize {
+                return Err(ProtocolError::InvalidFrame {
+                    message: "Option too large",
+                    req_id,
+                });
+            }
+
+            dst.put_u16(key.len() as u16);
+            dst.put_u16(value.len() as u16);
+
             dst.put_slice(value);
             dst.put_slice(key);
         }
     }
 
-    Ok((dst.len() - start) as u32)
+    Ok(())
 }
 
 fn decode_options(
@@ -334,6 +449,7 @@ fn encode_headers(
     config: &FramerConfig,
     dst: &mut BytesMut,
     frame_start: usize,
+    route_len: u8,
 ) -> Result<(), ProtocolError> {
     let hlen = config.header_length as usize;
 
@@ -354,6 +470,8 @@ fn encode_headers(
     let opcode = headers.opcode as u8;
 
     dst[frame_start + (config.version_pos - 1) as usize] = headers.version;
+
+    dst[frame_start + (config.route_len_pos - 1) as usize] = route_len;
 
     dst[frame_start + (config.opcode_pos - 1) as usize] = opcode;
 
@@ -470,7 +588,7 @@ fn decode_headers(bytes: &[u8], config: &FramerConfig) -> Result<RequestHeaders,
         Some(value) => *value,
         None => {
             return Err(ProtocolError::InvalidFrame {
-                message: "Route length not found",
+                message: "Options count not found",
                 req_id: Some(req_id),
             });
         }

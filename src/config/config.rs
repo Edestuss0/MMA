@@ -109,24 +109,32 @@ impl Config {
     }
 }
 
-pub const MMA_VERSION: u8 = 1;
+pub const MMA_VERSION: u8 = 2;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct FramerConfig {
     pub max_message_length: u32,
     pub opcode_pos: u8,
     pub version_pos: u8,
     pub route_len_pos: u8,
-    pub route_order: u8,
-    pub payload_order: u8,
-    pub options_order: u8,
     pub options_count_pos: u8,
     pub options_key_first: bool,
     pub header_length: u8,
     pub big_bytes_config: BigBytesConfig,
+    pub body_order: BodyOrder,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
+pub enum BodyOrder {
+    RouteOptionsPayload,
+    RoutePayloadOptions,
+    OptionsRoutePayload,
+    OptionsPayloadRoute,
+    PayloadRouteOptions,
+    PayloadOptionsRoute,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct BigBytesConfig {
     pub payload_len_order: u8,
     pub options_len_order: u8,
@@ -195,16 +203,6 @@ impl FramerConfig {
             }
         }
 
-        let orders = [self.payload_order, self.options_order, self.route_order];
-        if orders.contains(&0) {
-            return Err(());
-        }
-        for item in orders {
-            if orders.iter().filter(|&&x| x == item).count() > 1 || item > 3 {
-                return Err(());
-            }
-        }
-
         self.big_bytes_config.validate()?;
 
         Result::Ok(())
@@ -219,9 +217,7 @@ impl Default for FramerConfig {
             max_message_length: 10 * 1000 * 1000,
             route_len_pos: 3,
             options_count_pos: 4,
-            route_order: 1,
-            options_order: 2,
-            payload_order: 3,
+            body_order: BodyOrder::RouteOptionsPayload,
             options_key_first: true,
             header_length: MIN_HEADER_LEN,
             big_bytes_config: BigBytesConfig::new(),

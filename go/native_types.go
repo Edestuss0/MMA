@@ -32,44 +32,46 @@ type nativeTLSConfig struct {
 
 type nativeServerConfig struct {
 	bindIP           unsafe.Pointer
-	port             uint16
-	maxBatch         uint32
-	maxInFlight      uint32
-	framer           nativeFramerConfig
-	maxConnections   uint32
+	tlsConfig        unsafe.Pointer
 	drainTimeoutMS   uint64
 	shutdownGraceMS  uint64
 	requestTimeoutMS uint64
 	writeTimeoutMS   uint64
 	socketBackoffUS  uint64
-	tlsConfig        unsafe.Pointer
+	framer           nativeFramerConfig
+	maxBatch         uint32
+	maxInFlight      uint32
+	maxConnections   uint32
+	port             uint16
 }
 
 // Request/response descriptors passed by the unified C ABI. Keep these exact
 // field orders and offsets synchronized with include/mma.h.
 type nativeOptionInfo struct {
 	keyPointer   unsafe.Pointer
-	keyLength    uintptr
 	valuePointer unsafe.Pointer
-	valueLength  uintptr
+	keyLength    uint16
+	valueLength  uint16
 }
 
 type nativeRequestInfo struct {
 	route        unsafe.Pointer
-	routeLen     uintptr
+	payload      unsafe.Pointer
+	options      unsafe.Pointer
+	payloadLen   uint32
+	requestID    uint32
+	routeLen     uint8
 	opcode       uint8
 	version      uint8
-	requestID    uint32
-	payload      unsafe.Pointer
-	payloadLen   uintptr
-	options      unsafe.Pointer
-	optionsCount uintptr
+	optionsCount uint8
 }
 
 type nativeResponseInfo struct {
-	opcode       uint8
+	route        unsafe.Pointer
 	payload      unsafe.Pointer
-	payloadLen   uintptr
 	options      unsafe.Pointer
-	optionsCount uintptr
+	payloadLen   uint32
+	opcode       uint8
+	route_len    uint8
+	optionsCount uint8
 }

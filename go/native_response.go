@@ -22,7 +22,7 @@ type ResponseBuilder struct {
 	payloadString           string
 	nativeOverflow          []nativeOptionInfo
 	nativeRequestPayload    unsafe.Pointer
-	nativeRequestPayloadLen uintptr
+	nativeRequestPayloadLen uint32
 
 	inlinePayload [128]byte
 	nativeInline  [8]nativeOptionInfo
@@ -90,7 +90,7 @@ func (b *ResponseBuilder) SetPayload(payload []byte) error {
 	b.payloadString = ""
 	b.setFlag(responseFlagUseRequestPayload, false)
 	if len(payload) != 0 && b.flags&responseFlagHasRequestPayload != 0 &&
-		uintptr(len(payload)) == b.nativeRequestPayloadLen &&
+		uint32(len(payload)) == b.nativeRequestPayloadLen &&
 		byteSlicePointer(payload) == b.nativeRequestPayload {
 		b.payload = payload
 		return nil
@@ -133,7 +133,7 @@ func (b *ResponseBuilder) SetPayloadString(payload string) error {
 	return nil
 }
 
-func (b *ResponseBuilder) setNativeRequestPayload(pointer unsafe.Pointer, length uintptr) {
+func (b *ResponseBuilder) setNativeRequestPayload(pointer unsafe.Pointer, length uint32) {
 	b.nativeRequestPayload = pointer
 	b.nativeRequestPayloadLen = length
 	b.setFlag(responseFlagHasRequestPayload, length == 0 || pointer != nil)
@@ -157,9 +157,9 @@ func (b *ResponseBuilder) AddOption(key, value string) error {
 
 	info := nativeOptionInfo{
 		keyPointer:   stringDataPointer(key),
-		keyLength:    uintptr(len(key)),
+		keyLength:    uint16(len(key)),
 		valuePointer: stringDataPointer(value),
-		valueLength:  uintptr(len(value)),
+		valueLength:  uint16(len(value)),
 	}
 	if count < len(b.nativeInline) {
 		b.nativeInline[count] = info
@@ -230,20 +230,20 @@ func makeNativeResponseInfo(
 		}
 		views[i] = nativeOptionInfo{
 			keyPointer:   stringDataPointer(option.Key),
-			keyLength:    uintptr(len(option.Key)),
+			keyLength:    uint16(len(option.Key)),
 			valuePointer: stringDataPointer(option.Value),
-			valueLength:  uintptr(len(option.Value)),
+			valueLength:  uint16(len(option.Value)),
 		}
 	}
 
 	info := nativeResponseInfo{
 		opcode:     uint8(opcode),
 		payload:    byteSlicePointer(payload),
-		payloadLen: uintptr(len(payload)),
+		payloadLen: uint32(len(payload)),
 	}
 	if len(views) != 0 {
 		info.options = unsafe.Pointer(unsafe.SliceData(views))
-		info.optionsCount = uintptr(len(views))
+		info.optionsCount = uint8(len(views))
 	}
 	return info, views, nil
 }
@@ -265,11 +265,11 @@ func makeNativeResponseInfoFromDescriptors(
 	info := nativeResponseInfo{
 		opcode:     uint8(opcode),
 		payload:    byteSlicePointer(payload),
-		payloadLen: uintptr(len(payload)),
+		payloadLen: uint32(len(payload)),
 	}
 	if len(options) != 0 {
 		info.options = unsafe.Pointer(unsafe.SliceData(options))
-		info.optionsCount = uintptr(len(options))
+		info.optionsCount = uint8(len(options))
 	}
 	return info, nil
 }
