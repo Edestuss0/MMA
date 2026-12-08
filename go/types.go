@@ -116,11 +116,12 @@ func (r *RequestInfo) Clone() *RequestInfo {
 }
 
 type Response struct {
-	Opcode  ResponseOpcode
-	Version uint8 // The native server currently sets the protocol version itself.
-	ReqID   uint32
 	Options []Option
 	Payload []byte
+	Route   string
+	ReqID   uint32
+	Version uint8 // The native server currently sets the protocol version itself.
+	Opcode  ResponseOpcode
 }
 
 type BigBytesConfig struct {

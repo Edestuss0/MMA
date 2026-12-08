@@ -6,6 +6,7 @@ use MMA::core::server::Server;
 use bytes::Bytes;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::time::sleep;
 
 #[tokio::main]
 async fn main() {
@@ -131,7 +132,10 @@ async fn change(_req: Request, res: Response, handle: ServerHandle, tls: TlsConf
         tls_config: Some(tls),
         ..Default::default()
     };
-    let _ = handle.change_config(config);
+    tokio::spawn(async move {
+        sleep(Duration::from_secs(2)).await;
+        let _ = handle.change_config(config);
+    });
     res
 }
 

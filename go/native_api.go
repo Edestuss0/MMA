@@ -10,7 +10,7 @@ import (
 	"github.com/ebitengine/purego"
 )
 
-const requiredNativeABIVersion uint32 = 3
+const requiredNativeABIVersion uint32 = 4
 
 type nativeAPI struct {
 	library uintptr
@@ -67,7 +67,7 @@ func getNativeAPI() (*nativeAPI, error) {
 	api := &nativeAPI{library: library}
 	if err := bindNativeFunction(library, "mma_abi_version", &api.abiVersion); err != nil {
 		_ = closeNativeLibrary(library)
-		return nil, fmt.Errorf("native library does not expose the MMA ABI version; rebuild the Rust library for ABI 3: %w", err)
+		return nil, fmt.Errorf("native library does not expose the MMA ABI version; rebuild the Rust library for ABI 4: %w", err)
 	}
 	version := api.abiVersion()
 	if version != requiredNativeABIVersion {

@@ -251,7 +251,8 @@ func nativeRouteCallbackImpl(requestToken, infoPointer unsafe.Pointer, userData 
 		nativeInfo := (*nativeRequestInfo)(infoPointer)
 		// ResponseBuilder stores this length as uintptr internally; the ABI
 		// descriptor itself correctly uses uint32.
-		builder.setNativeRequestPayload(nativeInfo.payload, uint32(nativeInfo.payloadLen))
+		builder.setNativeRequestPayload(nativeInfo.payload, nativeInfo.payloadLen)
+		builder.setNativeRequestRoute(nativeInfo.route, nativeInfo.routeLen)
 
 		request, err := requestInfoFromNative(infoPointer, storage)
 		if err != nil {

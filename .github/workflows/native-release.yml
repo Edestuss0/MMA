@@ -65,7 +65,7 @@ jobs:
         env:
           CARGO_TERM_COLOR: always
 
-      - name: Compile and link both C examples against ABI 3
+      - name: Compile and link both C examples against ABI 4
         shell: bash
         run: |
           set -euo pipefail
@@ -141,7 +141,7 @@ jobs:
               (void)handle;
               (void)token;
 
-              return MMA_ABI_VERSION == 3u && route != nullptr && channel != nullptr
+              return MMA_ABI_VERSION == 4u && route != nullptr && channel != nullptr
                   ? 0
                   : 1;
           }
@@ -206,7 +206,7 @@ jobs:
           CARGO_TERM_COLOR: always
           RUST_BACKTRACE: 1
 
-      - name: Compile and link both C examples against ABI 3
+      - name: Compile and link both C examples against ABI 4
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -292,7 +292,7 @@ jobs:
               MMA_ChannelCallback channel = channel_callback;
               (void)config; (void)tls; (void)option; (void)request;
               (void)response; (void)server; (void)handle; (void)token;
-              return MMA_ABI_VERSION == 3u && route != nullptr && channel != nullptr
+              return MMA_ABI_VERSION == 4u && route != nullptr && channel != nullptr
                   ? 0 : 1;
           }
           '@ | Set-Content -LiteralPath $source -Encoding ascii

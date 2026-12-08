@@ -35,14 +35,11 @@ impl Encoder<Response> for Framer {
         let frame_start = dst.len();
 
         let result = (|| {
-            let config = match &self.cached_config {
-                Some(config) => config.clone(),
-                None => self
-                    .config
-                    .read()
-                    .expect("Framer config lock poisoned")
-                    .clone(),
-            };
+            let config = self
+                .config
+                .read()
+                .expect("Framer config lock poisoned")
+                .clone();
 
             let route_len =
                 u8::try_from(item.route.len()).map_err(|_| ProtocolError::InvalidFrame {
@@ -204,7 +201,6 @@ impl Decoder for Framer {
         };
 
         if src.len() < config.header_length as usize {
-            self.cached_config = Some(config);
             return Ok(None);
         }
 

@@ -20,6 +20,7 @@ const (
 type ResponseBuilder struct {
 	payload                 []byte
 	payloadString           string
+	route          					string
 	nativeOverflow          []nativeOptionInfo
 	nativeRequestPayload    unsafe.Pointer
 	nativeRequestPayloadLen uint32
@@ -71,6 +72,18 @@ func (b *ResponseBuilder) resetForReuse() {
 	b.flags = responseFlagActive
 }
 
+func (b *ResponseBuilder) setNativeRequestRoute(
+    pointer unsafe.Pointer,
+    length uint8,
+) {
+    if length == 0 {
+        b.route = ""
+        return
+    }
+
+    b.route = unsafe.String((*byte)(pointer), int(length))
+}
+
 // SetStatus changes the response opcode. The native server controls protocol version.
 func (b *ResponseBuilder) SetStatus(opcode ResponseOpcode) error {
 	if !b.active() || !validResponseOpcode(opcode) {
@@ -79,6 +92,20 @@ func (b *ResponseBuilder) SetStatus(opcode ResponseOpcode) error {
 	b.opcode = opcode
 	return nil
 }
+
+
+// SetRoute changes the response route.
+func (b *ResponseBuilder) SetRoute(route string) error {
+	if !b.active() {
+		return ErrInvalidArgument
+	}
+	if len(route) > 255 {
+		return ErrInvalidArgument
+	}
+	b.route = route
+	return nil
+}
+
 
 // SetPayload forwards the original borrowed request slice unchanged when
 // possible. Other payloads up to 128 bytes are copied into inline storage;
@@ -253,12 +280,13 @@ func makeNativeResponseInfo(
 func makeNativeResponseInfoFromDescriptors(
 	opcode ResponseOpcode,
 	payload []byte,
+	route string,
 	options []nativeOptionInfo,
 ) (nativeResponseInfo, error) {
 	if opcode == 0 {
 		opcode = StatusMessage
 	}
-	if !validResponseOpcode(opcode) || len(options) > 255 {
+	if !validResponseOpcode(opcode) || len(options) > 255 || len(route) > 255  {
 		return nativeResponseInfo{}, ErrInvalidArgument
 	}
 
@@ -266,6 +294,8 @@ func makeNativeResponseInfoFromDescriptors(
 		opcode:     uint8(opcode),
 		payload:    byteSlicePointer(payload),
 		payloadLen: uint32(len(payload)),
+		route: stringDataPointer(route),
+		route_len: uint8(len(route)),
 	}
 	if len(options) != 0 {
 		info.options = unsafe.Pointer(unsafe.SliceData(options))
@@ -280,7 +310,7 @@ func completeRoute(api *nativeAPI, completionToken unsafe.Pointer, builder *Resp
 	}
 
 	views := builder.optionDescriptors()
-	info, err := makeNativeResponseInfoFromDescriptors(builder.opcode, builder.payload, views)
+	info, err := makeNativeResponseInfoFromDescriptors(builder.opcode, builder.payload, builder.route, views)
 	if err != nil {
 		logNativeResponseError(err)
 		builder.opcode = StatusInternalError
@@ -297,7 +327,7 @@ func completeRoute(api *nativeAPI, completionToken unsafe.Pointer, builder *Resp
 		const fallback = "Internal server error"
 		builder.payload = builder.inlinePayload[:len(fallback)]
 		copy(builder.payload, fallback)
-		info, err = makeNativeResponseInfoFromDescriptors(builder.opcode, builder.payload, nil)
+		info, err = makeNativeResponseInfoFromDescriptors(builder.opcode, builder.payload, builder.route, nil)
 		if err != nil {
 			builder.setFlag(responseFlagActive, false)
 			return

@@ -6,6 +6,8 @@ use MMA::core::router::Router;
 use MMA::core::server::Server;
 use bytes::Bytes;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::Duration;
+use tokio::time::sleep;
 
 #[tokio::main]
 async fn main() {
@@ -141,7 +143,10 @@ async fn change(_req: Request, res: Response, handle: ServerHandle) -> Response 
         max_connections: 128_000,
         ..Default::default()
     };
-    let _ = handle.change_config(config);
+    tokio::spawn(async move {
+        sleep(Duration::from_secs(2)).await;
+        let _ = handle.change_config(config);
+    });
     res
 }
 
