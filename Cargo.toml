@@ -16,6 +16,7 @@ ahash = "0.8.12"
 strum = "0.28.0" 
 tokio-rustls = "0.26.6"
 strum_macros = "0.28.0"
+arc-swap = "1.9.5"
 
 [dev-dependencies]
 rand = "0.10.4"

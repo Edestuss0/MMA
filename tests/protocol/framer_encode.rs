@@ -1,5 +1,6 @@
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use bytes::{Bytes, BytesMut};
 use tokio_util::codec::Encoder;
 
@@ -32,7 +33,8 @@ fn all_big_bytes_orders() -> [[u8; 3]; 6] {
 }
 
 fn new_framer(config: &FramerConfig) -> Framer {
-    Framer::new(Arc::new(RwLock::new(config.clone()))).expect("test FramerConfig must be valid")
+    Framer::new(Arc::new(ArcSwap::from_pointee(config.clone())))
+        .expect("test FramerConfig must be valid")
 }
 
 fn sample_response() -> Response {

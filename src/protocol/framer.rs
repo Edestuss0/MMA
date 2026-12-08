@@ -1,4 +1,4 @@
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use crate::config::config::{
     BigBytesConfig, BodyOrder, ConfigError, FramerConfig, RESERVED_SUFFIX,
@@ -6,24 +6,36 @@ use crate::config::config::{
 pub(crate) use crate::core::commands::{
     ProtocolError, Request, RequestHeaders, RequestOpcode, Response, ResponseHeaders,
 };
+use arc_swap::{ArcSwap, Cache};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio_util::codec::{Decoder, Encoder};
 
+pub type SharedFramerConfig = Arc<ArcSwap<FramerConfig>>;
+
+type FramerConfigCache = Cache<SharedFramerConfig, Arc<FramerConfig>>;
+
 #[derive(Clone, Debug)]
 pub struct Framer {
-    pub config: Arc<RwLock<FramerConfig>>,
+    pub config: SharedFramerConfig,
+    config_cache: FramerConfigCache,
     cached_header: Option<RequestHeaders>,
-    cached_config: Option<FramerConfig>,
+    decode_cached_config: Option<Arc<FramerConfig>>,
 }
 
 impl Framer {
-    pub fn new(cfg: Arc<RwLock<FramerConfig>>) -> Result<Self, ConfigError> {
-        let config = cfg.read().expect("lock poisoned").clone();
-        config.validate().map_err(|()| ConfigError::Framer)?;
+    pub fn new(cfg: SharedFramerConfig) -> Result<Self, ConfigError> {
+        let mut config_cache = Cache::new(Arc::clone(&cfg));
+
+        config_cache
+            .load()
+            .validate()
+            .map_err(|()| ConfigError::Framer)?;
+
         Ok(Self {
             config: cfg,
             cached_header: None,
-            cached_config: Some(config),
+            decode_cached_config: None,
+            config_cache,
         })
     }
 }
@@ -35,11 +47,7 @@ impl Encoder<Response> for Framer {
         let frame_start = dst.len();
 
         let result = (|| {
-            let config = self
-                .config
-                .read()
-                .expect("Framer config lock poisoned")
-                .clone();
+            let config = self.config_cache.load().as_ref();
 
             let route_len =
                 u8::try_from(item.route.len()).map_err(|_| ProtocolError::InvalidFrame {
@@ -191,14 +199,18 @@ impl Decoder for Framer {
     type Error = ProtocolError;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        let config = match &self.cached_config {
-            Some(config) => config.clone(),
-            None => self
-                .config
-                .read()
-                .expect("Framer config lock poisoned")
-                .clone(),
-        };
+        if src.is_empty() {
+            return Ok(None);
+        }
+
+        if self.decode_cached_config.is_none() {
+            self.decode_cached_config = Some(Arc::clone(self.config_cache.load()));
+        }
+
+        let config = self
+            .decode_cached_config
+            .as_deref()
+            .expect("Decoder config isn't initialized");
 
         if src.len() < config.header_length as usize {
             return Ok(None);
@@ -249,12 +261,9 @@ impl Decoder for Framer {
             })?;
 
         if src.len() < frame_len {
-            self.cached_config = Some(config);
             self.cached_header = Some(headers);
             return Ok(None);
         }
-        self.cached_header = None;
-        self.cached_config = None;
 
         src.advance(config.header_length as usize);
 
@@ -300,6 +309,8 @@ impl Decoder for Framer {
                 options = decode_options(option_bytes, &config, &headers, Some(headers.req_id))?;
             }
         }
+        self.cached_header = None;
+        self.decode_cached_config = None;
 
         Ok(Some(Request {
             headers,

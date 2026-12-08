@@ -63,7 +63,7 @@ where
                 if let Err(e) = sink.flush().await {
                     return Err(e);
                 }
-                Ok(())
+                return Ok(())
             })
             .await;
             match result {

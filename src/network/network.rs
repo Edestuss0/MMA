@@ -8,11 +8,11 @@ use crate::network::handling::handle_cmd;
 use crate::network::handling::handle_fresh;
 use crate::network::utils::writer;
 use crate::protocol::framer::Framer;
+use arc_swap::ArcSwap;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use std::panic;
 use std::sync::Arc;
-use std::sync::RwLock;
 use std::sync::atomic::Ordering;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
@@ -43,7 +43,7 @@ pub async fn serve_connection<S, F, T>(
 {
     let mut config = config_receiver.borrow_and_update().clone();
 
-    let framer_config = Arc::new(RwLock::new(config.frame_config.clone()));
+    let framer_config = Arc::new(ArcSwap::from_pointee(config.frame_config.clone()));
 
     let framer = match Framer::new(Arc::clone(&framer_config)) {
         Ok(f) => f,
@@ -87,13 +87,7 @@ pub async fn serve_connection<S, F, T>(
                     .borrow_and_update()
                     .clone();
 
-                {
-                    let mut current = framer_config
-                        .write()
-                        .expect("Framer config lock poisoned");
-
-                    *current = next_config.frame_config.clone();
-                }
+                framer_config.store(Arc::new(next_config.frame_config.clone()));
 
                 config = next_config;
                 continue;
