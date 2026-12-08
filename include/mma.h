@@ -38,6 +38,23 @@ enum {
     MMA_RESPONSE_TIMEOUT = 11
 };
 
+enum {
+    LOG_LEVEL_ERROR = 1,
+    lOG_LEVEL_WARN = 2,
+    lOG_LEVEL_INFO = 3,
+    lOG_LEVEL_DEBUG = 4,
+    lOG_LEVEL_TRACE = 5
+};
+
+typedef struct MMA_LoggingConfig {
+    uint16_t queue_capacity;
+    uint8_t enabled;
+    uint8_t level;
+    uint8_t show_target;
+    uint8_t ansi;
+    uint8_t lossy;
+} MMA_LoggingConfig;
+
 /* Opaque library-owned objects. Never allocate these in C. */
 typedef struct MMA_Server MMA_Server;
 typedef struct MMA_ServerHandle MMA_ServerHandle;
@@ -83,6 +100,7 @@ typedef struct MMA_ServerConfig {
     uint32_t max_batch;
     uint32_t max_in_flight;
     uint32_t max_connections;
+    MMA_LoggingConfig logging_config;
     uint16_t port;
 } MMA_ServerConfig;
 

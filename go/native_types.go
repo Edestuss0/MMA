@@ -30,6 +30,15 @@ type nativeTLSConfig struct {
 	handshakeTimeoutMS uint64
 }
 
+type nativeLoggingConfig struct {
+	queueCapacity uint16
+	enabled       uint8
+	level         uint8
+	showTarget    uint8
+	ansi          uint8
+	lossy         uint8
+}
+
 type nativeServerConfig struct {
 	bindIP           unsafe.Pointer
 	tlsConfig        unsafe.Pointer
@@ -42,6 +51,7 @@ type nativeServerConfig struct {
 	maxBatch         uint32
 	maxInFlight      uint32
 	maxConnections   uint32
+	loggingConfig   nativeLoggingConfig
 	port             uint16
 }
 

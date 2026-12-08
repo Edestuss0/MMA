@@ -11,7 +11,6 @@ import (
 const (
 	responseFlagActive uint8 = 1 << iota
 	responseFlagHasRequestPayload
-	responseFlagUseRequestPayload
 )
 
 // ResponseBuilder is callback-scoped response state. It commits the complete
@@ -115,7 +114,6 @@ func (b *ResponseBuilder) SetPayload(payload []byte) error {
 		return ErrInvalidArgument
 	}
 	b.payloadString = ""
-	b.setFlag(responseFlagUseRequestPayload, false)
 	if len(payload) != 0 && b.flags&responseFlagHasRequestPayload != 0 &&
 		uint32(len(payload)) == b.nativeRequestPayloadLen &&
 		byteSlicePointer(payload) == b.nativeRequestPayload {
@@ -138,7 +136,6 @@ func (b *ResponseBuilder) SetPayloadInline(payload []byte) error {
 		return ErrInvalidArgument
 	}
 	b.payloadString = ""
-	b.setFlag(responseFlagUseRequestPayload, false)
 	copy(b.inlinePayload[:], payload)
 	b.payload = b.inlinePayload[:len(payload)]
 	return nil
@@ -150,7 +147,6 @@ func (b *ResponseBuilder) SetPayloadString(payload string) error {
 	if !b.active() {
 		return ErrInvalidArgument
 	}
-	b.setFlag(responseFlagUseRequestPayload, false)
 	b.payloadString = payload
 	if len(payload) == 0 {
 		b.payload = nil
@@ -315,7 +311,6 @@ func completeRoute(api *nativeAPI, completionToken unsafe.Pointer, builder *Resp
 		logNativeResponseError(err)
 		builder.opcode = StatusInternalError
 		builder.payloadString = ""
-		builder.setFlag(responseFlagUseRequestPayload, false)
 		count := int(builder.optionCount)
 		if count <= len(builder.nativeInline) {
 			clear(builder.nativeInline[:count])
@@ -333,20 +328,8 @@ func completeRoute(api *nativeAPI, completionToken unsafe.Pointer, builder *Resp
 			return
 		}
 	}
-	if builder.flags&responseFlagUseRequestPayload != 0 {
-		info.payload = builder.nativeRequestPayload
-		info.payloadLen = builder.nativeRequestPayloadLen
-	}
 	builder.nativeInfo = info
 	status := api.requestComplete(completionToken, unsafe.Pointer(&builder.nativeInfo))
-
-	runtime.KeepAlive(builder.payload)
-	runtime.KeepAlive(builder.payloadString)
-	runtime.KeepAlive(builder.inlinePayload)
-	runtime.KeepAlive(builder.nativeInline)
-	runtime.KeepAlive(builder.nativeOverflow)
-	runtime.KeepAlive(views)
-	runtime.KeepAlive(&builder.nativeInfo)
 	runtime.KeepAlive(builder)
 
 	builder.setFlag(responseFlagActive, false)

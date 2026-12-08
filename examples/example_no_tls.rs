@@ -1,5 +1,5 @@
 use MMA::config::config::BodyOrder::{self};
-use MMA::config::config::{BigBytesConfig, Config, FramerConfig};
+use MMA::config::config::{BigBytesConfig, Config, FramerConfig, LoggingConfig};
 use MMA::core::commands::{Request, Response, ResponseOpcode};
 use MMA::core::handle::ServerHandle;
 use MMA::core::router::Router;
@@ -31,6 +31,10 @@ async fn main() {
         max_batch: 65535,
         max_in_flight: 65535,
         max_connections: 128_000,
+        logging_config: LoggingConfig {
+            enabled: false,
+            ..Default::default()
+        },
         ..Default::default()
     };
 

@@ -97,7 +97,10 @@ impl ChannelHub {
                     Ok(()) => delivered += 1,
                     Err(e) => {
                         failed += 1;
-                        eprintln!("Broadcast error: {e}");
+                        tracing::warn!(
+                            error = %e,
+                            "Broadcast error"
+                        );
                     }
                 }
             }

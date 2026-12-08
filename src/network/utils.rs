@@ -63,23 +63,29 @@ where
                 if let Err(e) = sink.flush().await {
                     return Err(e);
                 }
-                return Ok(())
+                return Ok(());
             })
             .await;
             match result {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => {
-                    eprintln!("Writer error: {e}");
+                    tracing::error!(
+                        error = %e,
+                        "Writer error"
+                    );
                     return;
                 }
                 Err(_) => {
-                    eprintln!("Writer timeout");
+                    tracing::error!("Writer timeout");
                     return;
                 }
             }
         }
         if let Err(error) = tokio::time::timeout(timeout, sink.close()).await {
-            eprintln!("Writer close timeout: {error}");
+            tracing::error!(
+                error = %error,
+                "Writer close timeout"
+            );
         }
     })
 }

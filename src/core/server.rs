@@ -88,7 +88,10 @@ impl Server {
     }
 
     pub async fn run(&mut self, router: Router) -> Result<(), std::io::Error> {
-        println!("Server listen on {} now", self.config.address);
+        tracing::info!(
+            address = %self.config.address,
+            "Server listen on"
+        );
         self.run_until(router, async {
             let _ = tokio::signal::ctrl_c().await;
         })
@@ -164,11 +167,14 @@ impl Server {
                         match tokio::time::timeout(tht, ta.accept(socket)).await {
                             Ok(Ok(ts)) => Box::new(ts),
                             Ok(Err(e)) => {
-                                eprintln!("TLS Handshake failed: {e}");
+                                tracing::warn!(
+                                    error = %e,
+                                    "TLS Handshake failed"
+                                );
                                 return;
                             }
                             Err(_) => {
-                                eprintln!("TLS Handshake timeout");
+                                tracing::warn!("TLS Handshake timeout");
                                 return;
                             }
                         }
@@ -185,7 +191,8 @@ impl Server {
                     kill,
                     permit,
                     move || {
-                        let conn_id = current_channel_connection_id.fetch_add(1, Ordering::Relaxed);
+                        let conn_id = next_channel_id(&current_channel_connection_id)
+                            .ok_or_else(|| String::from("Channel ID space exhausted"))?;
                         let (sender, receiver) = mpsc::channel::<Response>(256);
                         channel_hub.register(conn_id, sender)?;
                         Ok((SocketStatus::Channel(conn_id), receiver))
@@ -202,10 +209,18 @@ impl Server {
             .await
             .is_err()
         {
-            eprintln!("graceful shutdown: grace period expired, killing connections");
+            tracing::info!("Graceful shutdown: grace period expired, killing connections");
             kill.cancel();
             conns.wait().await;
         }
         result
     }
+}
+
+fn next_channel_id(counter: &AtomicU32) -> Option<u32> {
+    counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            current.checked_add(1).filter(|next| *next != 0)
+        })
+        .ok()
 }

@@ -48,7 +48,10 @@ pub async fn serve_connection<S, F, T>(
     let framer = match Framer::new(Arc::clone(&framer_config)) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("Cannot create framer: {e}");
+            tracing::warn!(
+                error = %e,
+                "Cannot create framer"
+            );
             return;
         }
     };
@@ -75,7 +78,10 @@ pub async fn serve_connection<S, F, T>(
             () = context.disconnect.cancelled() => break,
             result = &mut writer => {
                 writer_stopped = true;
-                eprintln!("Writer stopped: {result:?}");
+                tracing::debug!(
+                    error = ?result,
+                    "Writer stopped"
+                );
                 break;
             },
             changed = config_receiver.changed() => {
@@ -97,15 +103,23 @@ pub async fn serve_connection<S, F, T>(
                     Some(Ok(())) => {}
 
                     Some(Err(error)) if error.is_cancelled() => {
-                        eprintln!("Inflight task cancelled");
+                        tracing::debug!(
+                "Inflight task cancelled"
+            );
                     }
 
                     Some(Err(error)) if error.is_panic() => {
-                        eprintln!("Inflight task panicked: {error}");
+                        tracing::debug!(
+                            error = %error,
+                            "Inflight task panicked"
+                        );
                     }
 
                     Some(Err(error)) => {
-                        eprintln!("Inflight task failed: {error}");
+                         tracing::debug!(
+                            error = %error,
+                "Inflight task failed"
+            );
                     }
 
                     None => {}
@@ -117,7 +131,10 @@ pub async fn serve_connection<S, F, T>(
                 let status = SocketStatus::from_u64(context.socket_status.load(Ordering::Acquire));
                 if let SocketStatus::Channel(id) = status
                     && let Err(e) = (context.on_channel_disconnect)(id) {
-                        eprintln!("Error with channel disconnecting: {e}");
+                        tracing::warn!(
+                            error = %e,
+                            "Error with channel disconnecting"
+                        );
                     }
                 break;
             },
@@ -127,7 +144,10 @@ pub async fn serve_connection<S, F, T>(
             Result::Ok(cmd) => {
                 if let Err(r) = Router::validate_version(&cmd) {
                     if let Err(e) = tx.send(r).await {
-                        eprintln!("Failed to send version error {e}");
+                        tracing::warn!(
+                            error = %e,
+                            "Failed to send version error"
+                        );
                     }
                     continue;
                 }
@@ -141,7 +161,10 @@ pub async fn serve_connection<S, F, T>(
                             Ok(permit) => permit,
 
                             Err(error) => {
-                                eprintln!("Global semaphore closed: {error}");
+                                tracing::warn!(
+                                    error = %error,
+                                    "Global semaphore closed"
+                                );
                                 break;
                             }
                         }
@@ -155,13 +178,31 @@ pub async fn serve_connection<S, F, T>(
                 let context = context.clone();
                 if context.socket_status.load(Ordering::Acquire) == SocketStatus::Fresh.to_u64() {
                     let context_fresh = context.clone();
-                    match tokio::time::timeout(request_timeout, handle_fresh(cmd, context_fresh))
-                        .await
-                    {
+                    let fresh = tokio::select! {
+                        biased;
+
+                        () = kill.cancelled() => {
+                            context.rollback_channel().await;
+                            break;
+                        }
+
+                        () = stop.cancelled() => {
+                            context.rollback_channel().await;
+                            break;
+                        }
+
+                        result = tokio::time::timeout(
+                            request_timeout,
+                            handle_fresh(cmd, context_fresh),
+                        ) => result,
+                    };
+                    match fresh {
                         Ok(r) => match r {
                             Ok(res) => {
                                 if let Err(e) = tx.send(res).await {
-                                    eprintln!("{e}");
+                                    tracing::warn!(
+                                        error = %e,
+                                    );
                                 }
                             }
                             Err(cmd) => {
@@ -177,14 +218,18 @@ pub async fn serve_connection<S, F, T>(
                                             if r.is_some()
                                                 && let Err(e) = tx.send(r.unwrap()).await
                                             {
-                                                eprintln!("{e}");
+                                                tracing::warn!(
+                                                    error = %e,
+                                                );
                                             }
                                         }
                                         Err(_) => {
                                             if let Err(e) =
                                                 tx.send(Response::timeout(req_id, route)).await
                                             {
-                                                eprintln!("{e}");
+                                                tracing::warn!(
+                                                    error = %e,
+                                                );
                                             }
                                         }
                                     }
@@ -194,7 +239,10 @@ pub async fn serve_connection<S, F, T>(
                         Err(_) => {
                             context.rollback_channel().await;
                             if let Err(e) = tx.send(Response::timeout(req_id, route)).await {
-                                eprintln!("Cannot send timeout response: {e}");
+                                tracing::warn!(
+                                    error = %e,
+                                    "Cannot send timeout response"
+                                );
                             }
                         }
                     }
@@ -208,19 +256,26 @@ pub async fn serve_connection<S, F, T>(
                             if r.is_some()
                                 && let Err(e) = tx.send(r.unwrap()).await
                             {
-                                eprintln!("{e}");
+                                tracing::warn!(
+                                    error = %e,
+                                );
                             }
                         }
                         Err(_) => {
                             if let Err(e) = tx.send(Response::timeout(req_id, route)).await {
-                                eprintln!("{e}");
+                                tracing::warn!(
+                                    error = %e,
+                                );
                             }
                         }
                     }
                 });
             }
             Err(ProtocolError::Io(error)) => {
-                eprintln!("Connection IO error: {error}");
+                tracing::warn!(
+                    error = %error,
+                    "Connection IO error"
+                );
                 break;
             }
 
@@ -245,7 +300,10 @@ pub async fn serve_connection<S, F, T>(
                     ))
                     .await
                 {
-                    eprintln!("Failed to send protocol error: {e}");
+                    tracing::warn!(
+                        error = %e,
+                        "Failed to send protocol error"
+                    );
                 }
 
                 break;
@@ -263,7 +321,10 @@ pub async fn serve_connection<S, F, T>(
         result = tokio::time::timeout(config.shutdown_grace, async {
             while let Some(r) = inflight.join_next().await {
                 if let Err(e) = r {
-                    eprintln!("Inflight task failed: {e}");
+                    tracing::warn!(
+                    error = %e,
+                    "Inflight task failed"
+                );
                 }
             }
         }) => result.is_ok()
@@ -273,7 +334,10 @@ pub async fn serve_connection<S, F, T>(
         inflight.abort_all();
         while let Some(r) = inflight.join_next().await {
             if let Err(e) = r {
-                eprintln!("Inflight task stopped: {e}");
+                tracing::warn!(
+                    error = %e,
+                    "Inflight task stopped"
+                );
             }
         }
     }
@@ -296,7 +360,10 @@ pub async fn serve_connection<S, F, T>(
         } else {
             match tokio::time::timeout(config.drain_timeout, &mut writer).await {
                 Ok(result) => {
-                    eprintln!("Writer finished: {result:?}");
+                    tracing::debug!(
+                        result = ?result,
+                        "Writer finished"
+                    );
                 }
 
                 Err(_) => {

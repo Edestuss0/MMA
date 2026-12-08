@@ -3,7 +3,7 @@ use std::{
     time::Duration,
 };
 
-use crate::config::config::ConfigError::{MaxBatch, MaxConnections, MaxInFlight, Port};
+use crate::config::config::ConfigError::{MaxBatch, MaxConnections, MaxInFlight};
 
 const MAX_SOCKET_BACKOFF: Duration = Duration::from_secs(1);
 
@@ -20,6 +20,7 @@ pub struct Config {
     pub write_timeout: Duration,
     pub socket_backoff: Duration,
     pub tls_config: Option<TlsConfig>,
+    pub logging_config: LoggingConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +44,8 @@ pub enum ConfigError {
     Port,
     #[error("invalid timeout value")]
     Timeout,
+    #[error("invalid logging config")]
+    Logging,
 }
 
 impl Default for Config {
@@ -59,6 +62,7 @@ impl Default for Config {
             write_timeout: Duration::from_secs(10),
             socket_backoff: Duration::from_millis(1),
             tls_config: None,
+            logging_config: LoggingConfig::default(),
         }
     }
 }
@@ -77,10 +81,6 @@ impl Config {
             return Err(MaxInFlight);
         }
 
-        if self.address.port() == 0 {
-            return Err(Port);
-        }
-
         if self.frame_config.validate().is_err() {
             return Err(ConfigError::Framer);
         }
@@ -89,27 +89,70 @@ impl Config {
             return Err(ConfigError::Timeout);
         }
 
-        if self.drain_timeout.is_zero() {
+        let tls_zero = if let Some(t) = &self.tls_config {
+            t.tls_handshake_timeout.is_zero()
+        } else {
+            false
+        };
+
+        if self.request_timeout.is_zero()
+            || self.shutdown_grace.is_zero()
+            || self.write_timeout.is_zero()
+            || self.drain_timeout.is_zero()
+            || tls_zero
+            || self.socket_backoff.is_zero()
+        {
             return Err(ConfigError::Timeout);
         }
 
-        if self.write_timeout.is_zero() {
-            return Err(ConfigError::Timeout);
-        }
-
-        if self.request_timeout.is_zero() {
-            return Err(ConfigError::Timeout);
-        }
-
-        if self.shutdown_grace.is_zero() {
-            return Err(ConfigError::Timeout);
-        }
+        self.logging_config.validate()?;
 
         Result::Ok(())
     }
 }
 
 pub const MMA_VERSION: u8 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogLevel {
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoggingConfig {
+    pub enabled: bool,
+    pub level: LogLevel,
+    pub show_target: bool,
+    pub ansi: bool,
+    pub queue_capacity: u16,
+    pub lossy: bool,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            level: LogLevel::Warn,
+            show_target: true,
+            ansi: false,
+            queue_capacity: 32_768,
+            lossy: true,
+        }
+    }
+}
+
+impl LoggingConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.queue_capacity == 0 {
+            return Err(ConfigError::Timeout);
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct FramerConfig {

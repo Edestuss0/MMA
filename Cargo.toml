@@ -17,6 +17,14 @@ strum = "0.28.0"
 tokio-rustls = "0.26.6"
 strum_macros = "0.28.0"
 arc-swap = "1.9.5"
+tracing = { version = "0.1", features = ["attributes"] }
+
+tracing-core = "0.1"
+tracing-subscriber = {
+    version = "0.3.23",
+    features = ["fmt", "registry", "env-filter"]
+}
+tracing-appender = "0.2"
 
 [dev-dependencies]
 rand = "0.10.4"

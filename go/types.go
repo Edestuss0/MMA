@@ -34,6 +34,16 @@ const (
 	StatusTimeout          ResponseOpcode = 11
 )
 
+type LogLevel uint8
+
+const (
+	LogLevelError LogLevel = 1
+	LogLevelWarn  LogLevel = 2
+	LogLevelInfo  LogLevel = 3
+	LogLevelDebug LogLevel = 4
+	LogLevelTrace LogLevel = 5
+)
+
 type Option struct {
 	Key   string
 	Value string
@@ -130,6 +140,15 @@ type BigBytesConfig struct {
 	ReqIDOrder      uint8
 }
 
+type LoggingConfig struct {
+	queueCapacity uint16
+	enabled       bool
+	level         LogLevel
+	showTarget    bool
+	ansi          bool
+	lossy         bool
+}
+
 type FramerConfig struct {
 	MaxMessageLength uint32
 	OpcodePos        uint8
@@ -158,6 +177,7 @@ type ServerConfig struct {
 	MaxBatch       uint32
 	MaxInFlight    uint32
 	MaxConnections uint32
+	loggingConfig  LoggingConfig
 	Port           uint16
 }
 

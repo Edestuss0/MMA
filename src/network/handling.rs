@@ -108,14 +108,15 @@ where
             }
             RequestOpcode::ChannelMessage => {
                 if &route == ReservedRoutes::CHANNEL_DISCONNECT.as_bytes() {
-                    if AssertUnwindSafe(context.router.on_channel_disconnect(cmd.clone(), conn_id))
-                        .catch_unwind()
-                        .await
-                        .is_err()
-                    {
+                    let hook_failed =
+                        AssertUnwindSafe(context.router.on_channel_disconnect(cmd, conn_id))
+                            .catch_unwind()
+                            .await
+                            .is_err();
+                    context.disconnect();
+                    if hook_failed {
                         return Some(Response::internal_error(req_id, route));
                     }
-                    context.disconnect();
                     return None;
                 }
                 match AssertUnwindSafe(context.router.handle_channel(cmd, &conn_id))

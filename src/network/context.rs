@@ -124,7 +124,10 @@ where
 
             if let Err(error) = previous.await {
                 if !error.is_cancelled() {
-                    eprintln!("Previous channel relay failed: {error}");
+                    tracing::warn!(
+                        error = %error,
+                        "Previous channel relay failed"
+                    );
                 }
             }
         }
@@ -148,7 +151,10 @@ where
 
             if let Err(error) = task.await {
                 if !error.is_cancelled() {
-                    eprintln!("Channel relay task failed: {error}");
+                    tracing::warn!(
+                        error = %error,
+                        "Channel relay task failed"
+                    );
                 }
             }
         }
@@ -171,7 +177,10 @@ where
 
         if let Some(id) = id {
             if let Err(error) = (self.on_channel_disconnect)(id) {
-                eprintln!("Channel disconnect failed: {error}");
+                tracing::warn!(
+                    error = %error,
+                    "Channel disconnect failed"
+                );
             }
         }
     }

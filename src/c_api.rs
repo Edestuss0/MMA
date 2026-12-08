@@ -1,6 +1,8 @@
 #![allow(non_camel_case_types)]
 
-use crate::config::config::{BigBytesConfig, BodyOrder, Config, FramerConfig, TlsConfig};
+use crate::config::config::{
+    BigBytesConfig, BodyOrder, Config, FramerConfig, LogLevel, LoggingConfig, TlsConfig,
+};
 use crate::core::commands::{Request, Response, ResponseOpcode};
 use crate::core::handle::ServerHandle;
 use crate::core::router::Router;
@@ -129,6 +131,17 @@ pub struct MMA_TLSConfig {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct MMA_LoggingConfig {
+    queue_capacity: u16,
+    enabled: u8,
+    level: u8,
+    show_target: u8,
+    ansi: u8,
+    lossy: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct MMA_ServerConfig {
     pub bind_ip: *const c_char,
     pub tls_config: *const MMA_TLSConfig,
@@ -141,6 +154,7 @@ pub struct MMA_ServerConfig {
     pub max_batch: u32,
     pub max_in_flight: u32,
     pub max_connections: u32,
+    pub logging_config: MMA_LoggingConfig,
     pub port: u16,
 }
 
@@ -377,6 +391,44 @@ fn config_from_c(config: &MMA_ServerConfig) -> Option<Config> {
         })
     };
 
+    let log_c = config.logging_config;
+
+    let log_level = match &log_c.level {
+        1 => LogLevel::Error,
+        2 => LogLevel::Warn,
+        3 => LogLevel::Info,
+        4 => LogLevel::Debug,
+        5 => LogLevel::Trace,
+        _ => {
+            return None;
+        }
+    };
+
+    let logging_config = LoggingConfig {
+        enabled: if log_c.enabled != 0 && log_c.enabled != 1 {
+            return None;
+        } else {
+            log_c.enabled == 1
+        },
+        level: log_level,
+        ansi: if log_c.ansi != 0 && log_c.ansi != 1 {
+            return None;
+        } else {
+            log_c.ansi == 1
+        },
+        lossy: if log_c.lossy != 0 && log_c.lossy != 1 {
+            return None;
+        } else {
+            log_c.lossy == 1
+        },
+        queue_capacity: log_c.queue_capacity,
+        show_target: if log_c.show_target != 0 && log_c.show_target != 1 {
+            return None;
+        } else {
+            log_c.show_target == 1
+        },
+    };
+
     Some(Config {
         address: SocketAddr::new(ip, config.port),
         frame_config: framer_config_from_c(config.framer)?,
@@ -388,6 +440,7 @@ fn config_from_c(config: &MMA_ServerConfig) -> Option<Config> {
         request_timeout: Duration::from_millis(config.request_timeout_ms),
         write_timeout: Duration::from_millis(config.write_timeout_ms),
         socket_backoff: Duration::from_micros(config.socket_backoff_us),
+        logging_config: logging_config,
         tls_config,
     })
 }
@@ -609,6 +662,22 @@ fn router_from_registrations(
     let mut router = Router::new();
 
     for route in routes {
+        if routes.iter().any(|entry| entry.route == route.route)
+            || channel_handlers.iter().any(|e| e.route == route.route)
+        {
+            return Err(String::from("Routes has dublicates"));
+        }
+    }
+
+    for route in channel_handlers {
+        if routes.iter().any(|entry| entry.route == route.route)
+            || channel_handlers.iter().any(|e| e.route == route.route)
+        {
+            return Err(String::from("Channel handlers has dublicates"));
+        }
+    }
+
+    for route in routes {
         let callback = route.callback;
         let user_data = route.user_data;
         router
@@ -678,6 +747,14 @@ pub unsafe extern "C" fn mma_server_config_default(output: *mut MMA_ServerConfig
         request_timeout_ms: 10_000,
         write_timeout_ms: 10_000,
         socket_backoff_us: 1_000,
+        logging_config: MMA_LoggingConfig {
+            queue_capacity: 32768,
+            enabled: 1,
+            level: 2,
+            show_target: 1,
+            ansi: 0,
+            lossy: 1,
+        },
         tls_config: ptr::null(),
     };
     unsafe { *output = config };
@@ -851,7 +928,10 @@ pub unsafe extern "C" fn mma_server_start(server: *mut MMA_Server) -> i32 {
     ) {
         Ok(router) => router,
         Err(error) => {
-            eprintln!("MMA router initialization failed: {error}");
+            tracing::error!(
+                error = %error,
+                "MMA router initialization failed"
+            );
             return MMA_SERVER_ERROR;
         }
     };
@@ -908,13 +988,19 @@ pub unsafe extern "C" fn mma_server_start(server: *mut MMA_Server) -> i32 {
                     return;
                 }
                 if let Err(error) = running_server.run_until(router, stop.cancelled()).await {
-                    eprintln!("MMA server stopped after an error: {error}");
+                    tracing::error!(
+                        error = %error,
+                        "MMA server stopped after an error"
+                    );
                 }
             });
         }) {
         Ok(thread) => thread,
         Err(error) => {
-            eprintln!("Failed to create MMA runtime thread: {error}");
+            tracing::error!(
+                error = %error,
+                "Failed to create MMA runtime thread"
+            );
             return MMA_SERVER_ERROR;
         }
     };
@@ -936,12 +1022,18 @@ pub unsafe extern "C" fn mma_server_start(server: *mut MMA_Server) -> i32 {
             MMA_OK
         }
         Ok(Err(error)) => {
-            eprintln!("MMA server startup failed: {error}");
+            tracing::error!(
+                error = %error,
+                "MMA server startup failed"
+            );
             let _ = thread.join();
             MMA_SERVER_ERROR
         }
         Err(error) => {
-            eprintln!("MMA startup handshake failed: {error}");
+            tracing::error!(
+                error = %error,
+                "MMA startup handshake failed"
+            );
             let _ = thread.join();
             MMA_SERVER_ERROR
         }
@@ -1058,7 +1150,10 @@ pub unsafe extern "C" fn mma_server_handle_change_config(
     match handle.inner.change_config(config) {
         Ok(()) => MMA_OK,
         Err(error) => {
-            eprintln!("MMA config update failed: {error}");
+            tracing::warn!(
+                error = %error,
+                "MMA config update failed"
+            );
             MMA_SERVER_ERROR
         }
     }
