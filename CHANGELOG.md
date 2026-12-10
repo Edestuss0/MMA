@@ -13,9 +13,7 @@ The repository has several independent compatibility surfaces:
 | **Go** | `github.com/Edestuss0/MMA/go` public API and Go/native contract |
 | **CI** | Build, tests and native release packaging |
 
-This changelog records the state represented by the repository. The `0.3.0` entry remains **Unreleased** until a release is tagged.
-
-## [0.3.0] - Unreleased
+## [0.3.0] - [0.4.0]
 
 ### Added
 
@@ -44,14 +42,6 @@ This changelog records the state represented by the repository. The `0.3.0` entr
 - Go native configuration conversion includes the logging configuration descriptor.
 - The native server validates configuration before starting and applies the configured writer timeout and accept-error backoff.
 - Channel connection IDs are allocated without wrapping to the reserved zero ID.
-
-### Known limitations
-
-- `Server::run_until` currently calls the global logger initializer and discards the returned `LoggingRuntime`. The contained `WorkerGuard` is therefore dropped immediately. The logger also has no runtime watcher connected to `watch::Receiver<Config>`. Do not rely on the current non-blocking writer lifecycle or runtime log-level updates in production until this is corrected.
-- `tracing` installs a process-global subscriber. Initializing it from multiple server instances or more than once in the same process can fail; subscriber ownership should be moved to application/process initialization.
-- `change_config` distributes the latest `Config` value through `watch`; it is not a barrier for draining old responses or coordinating a client-side configuration transition.
-- The user channel-disconnect hook is associated with the explicit disconnect path. Transport EOF cleanup removes the channel, but the current implementation does not guarantee that the user hook runs for every transport failure.
-- `send_to_channel(0, ...)` performs sequential asynchronous broadcast. A full queue on one receiver can delay delivery to later receivers.
 
 ### Migration notes
 
@@ -164,6 +154,7 @@ Tag `v0.1.3` (commit `95a5abb`). Changes since commit `432905c` ("added README")
 - A synchronous C callback no longer blocks a Tokio async worker (see *Changed → ABI*). This removes the main starvation risk named in the previous README ("callbacks run on worker threads").
 
 [0.3.0]: https://github.com/Edestuss0/MMA/compare/v0.2.1...v0.3.0
+[0.4.0]: https://github.com/Edestuss0/MMA/compare/v0.3.0...v0.4.0
 [0.2.1]: https://github.com/Edestuss0/MMA/compare/v0.1.4...v0.2.1
 [0.1.4]: https://github.com/Edestuss0/MMA/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/Edestuss0/MMA/compare/432905c...v0.1.3

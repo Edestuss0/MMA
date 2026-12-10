@@ -23,6 +23,25 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
+  format:
+    name: Check Rust formatting
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable with rustfmt
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
   test:
     name: Test Rust, C, C++, and Go (Linux)
     runs-on: ubuntu-24.04
@@ -36,8 +55,6 @@ jobs:
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
 
       - name: Install Go
         uses: actions/setup-go@v7.1.0
@@ -46,9 +63,6 @@ jobs:
           cache: true
           cache-dependency-path: go.sum
 
-      - name: Check Rust formatting
-        run: cargo fmt --all -- --check
-
       - name: Run Rust tests
         run: cargo test --locked --all-targets
         env:
@@ -56,6 +70,7 @@ jobs:
           RUST_BACKTRACE: 1
 
       - name: Build release library
+        id: build_native_library
         run: cargo build --locked --release --lib
         env:
           CARGO_TERM_COLOR: always
@@ -68,7 +83,9 @@ jobs:
       - name: Compile and link both C examples against ABI 4
         shell: bash
         run: |
-          set -euo pipefail
+          set -uo pipefail
+
+          status=0
 
           for source in \
             examples/example_no_tls.c \
@@ -79,7 +96,7 @@ jobs:
 
             echo "Compiling and linking ${source}..."
 
-            cc \
+            if ! cc \
               -std=c11 \
               -D_POSIX_C_SOURCE=200809L \
               -Wall -Wextra -Wpedantic -Werror \
@@ -90,11 +107,25 @@ jobs:
               -lMMA \
               -pthread \
               -o "target/$name"
+            then
+              echo "Failed to compile ${source}" >&2
+              status=1
+              continue
+            fi
 
-            test -x "target/$name"
+            if [[ ! -x "target/$name" ]]; then
+              echo "Expected executable was not produced: target/$name" >&2
+              status=1
+              continue
+            fi
+
+            echo "Successfully compiled target/$name"
           done
 
+          exit "$status"
+
       - name: Check C++ header and callback compatibility
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -155,12 +186,15 @@ jobs:
             "$RUNNER_TEMP/mma_header_smoke.cpp"
 
       - name: Run Go unit tests
+        if: ${{ !cancelled() }}
         run: go test ./go
 
       - name: Run Go vet
+        if: ${{ !cancelled() }}
         run: go vet ./go
 
       - name: Run Go native integration tests
+        if: ${{ !cancelled() && steps.build_native_library.outcome == 'success' }}
         shell: bash
         env:
           MMA_NATIVE_DIR: ${{ github.workspace }}/target/release
@@ -201,6 +235,7 @@ jobs:
           arch: x64
 
       - name: Build native library
+        id: build_native_library
         run: cargo build --locked --release --lib
         env:
           CARGO_TERM_COLOR: always
@@ -217,6 +252,8 @@ jobs:
           }
 
           New-Item -ItemType Directory -Force -Path target | Out-Null
+
+          $compileFailed = $false
 
           foreach ($source in @(
               'examples/example_no_tls.c',
@@ -240,17 +277,26 @@ jobs:
                   $importLibrary
 
               if ($LASTEXITCODE -ne 0) {
-                  exit $LASTEXITCODE
+                  Write-Error "Failed to compile $source"
+                  $compileFailed = $true
+                  continue
               }
 
               if (!(Test-Path -LiteralPath $output -PathType Leaf)) {
-                  throw "MSVC did not produce $output"
+                  Write-Error "MSVC did not produce $output"
+                  $compileFailed = $true
+                  continue
               }
 
               Write-Host "Successfully compiled $output"
           }
 
+          if ($compileFailed) {
+              exit 1
+          }
+
       - name: Check C++ header and callback compatibility with MSVC
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -290,10 +336,19 @@ jobs:
               MMA_CompletionToken *token = nullptr;
               MMA_RouteCallback route = route_callback;
               MMA_ChannelCallback channel = channel_callback;
-              (void)config; (void)tls; (void)option; (void)request;
-              (void)response; (void)server; (void)handle; (void)token;
+
+              (void)config;
+              (void)tls;
+              (void)option;
+              (void)request;
+              (void)response;
+              (void)server;
+              (void)handle;
+              (void)token;
+
               return MMA_ABI_VERSION == 4u && route != nullptr && channel != nullptr
-                  ? 0 : 1;
+                  ? 0
+                  : 1;
           }
           '@ | Set-Content -LiteralPath $source -Encoding ascii
 
@@ -316,12 +371,15 @@ jobs:
           }
 
       - name: Run Go unit tests
+        if: ${{ !cancelled() }}
         run: go test ./go
 
       - name: Run Go vet
+        if: ${{ !cancelled() }}
         run: go vet ./go
 
       - name: Run Go native integration tests
+        if: ${{ !cancelled() && steps.build_native_library.outcome == 'success' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -345,7 +403,7 @@ jobs:
     if: >-
       startsWith(github.ref, 'refs/tags/v') ||
       (github.event_name == 'workflow_dispatch' && inputs.build_release_assets)
-    needs: [test, test-windows-c]
+    needs: [format, test, test-windows-c]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
 

@@ -10,8 +10,6 @@
 
 MMA is a library for implementing server-side applications on the MMA server runtime. The core is written in Rust and uses Tokio for asynchronous networking. Applications can use the Rust API directly, integrate through the C ABI, or use the Go package built on top of that ABI.
 
-This README documents the server library, its lifecycle, configuration, handlers, C ABI, and language bindings. It is not a client guide or a protocol specification.
-
 ## Contents
 
 - [Capabilities](#capabilities)
@@ -38,8 +36,6 @@ This README documents the server library, its lifecycle, configuration, handlers
   - [ServerHandle](#c-serverhandle)
   - [Status codes](#c-abi-status-codes)
 - [Go bindings](#go-bindings)
-- [Limits and operational notes](#limits-and-operational-notes)
-- [Tests and CI](#tests-and-ci)
 - [Versioning](#versioning)
 
 ## Capabilities
@@ -345,11 +341,8 @@ The following fields are immutable after server construction/start and are rejec
 - `drain_timeout` and `shutdown_grace`;
 - `tls_config`.
 
-`logging_config` is not currently wired to a runtime logging watcher. Do not rely on changing it through `change_config` to reconfigure an already initialized logger. For the same reason, treat logging settings as startup settings in this release.
 
 The listener, semaphores, TLS acceptor, and writer are created from startup configuration. This is why the corresponding settings cannot be changed through the handle.
-
-A runtime change to the framing configuration is delivered to existing connections through Tokio `watch` and the per-connection framer state. Applications must coordinate any such change with their clients; `watch` distributes the latest configuration value and is not a protocol-level transition handshake.
 
 ### TLS
 
@@ -368,8 +361,6 @@ let config = Config {
     ..Config::default()
 };
 ```
-
-The certificate and private key are read by the server process. The current TLS configuration uses server authentication only (`with_no_client_auth`): it does not request or validate client certificates. The handshake timeout must be non-zero. Certificate/key loading errors are reported during server construction.
 
 ### Logging
 
@@ -681,48 +672,6 @@ The Go package is in [`go/`](go/). Its import path is `github.com/Edestuss0/MMA/
 The binding uses `purego` to load the Rust native library dynamically. It checks that the loaded library reports ABI 4 before resolving the remaining symbols. It does not require CGO.
 
 Start from `cabi.DefaultServerConfig()` rather than a zero-value `ServerConfig`. The default helper queries the native C ABI and therefore loads the native library.
-
-## Limits and operational notes
-
-- `max_connections` and `max_in_flight` are startup-created semaphores; the current implementation does not resize them at runtime.
-- `max_batch` and `write_timeout` are captured when the per-connection writer is created; they are not runtime-updatable.
-- `address` and TLS settings determine listener/acceptor construction and require a restart to change.
-- The channel outbound queue is bounded. `send_to_channel` can wait for capacity; `try_send_to_channel` can reject a send. Broadcast with the async method is sequential and can be delayed by a slow receiver.
-- The current user disconnect hook is associated with an explicit channel-disconnect request; transport EOF/connection cleanup removes the channel but does not guarantee the user hook is called in every path.
-- Synchronous Rust/C/Go handlers should not perform blocking I/O or long CPU work on Tokio workers. Use application-owned bounded executors for blocking work.
-- The current C callback model is synchronous and callback-scoped. It does not support retaining the completion token for later completion.
-- TLS currently verifies the server side only; no client certificate authentication is configured by the Rust TLS builder.
-- Logging has the implementation limitations listed in [Logging](#logging). Do not treat runtime log reconfiguration or guaranteed non-blocking flush as supported until those issues are fixed.
-
-## Tests and CI
-
-The repository workflow currently runs:
-
-```bash
-cargo fmt --all -- --check
-cargo test --locked --all-targets
-cargo build --locked --release --lib
-cargo build --locked --release --examples
-go test ./go
-go vet ./go
-```
-
-It also compiles both C examples against the native library, checks C++17 header compatibility, runs Go native integration tests on Linux and Windows, and packages native releases for four operating-system/architecture targets.
-
-To run the Go native integration tests against a local release build:
-
-```bash
-cargo build --locked --release --lib
-MMA_NATIVE_DIR="$PWD/target/release" go test -tags native_integration ./go
-```
-
-On Windows PowerShell:
-
-```powershell
-cargo build --locked --release --lib
-$env:MMA_NATIVE_DIR = (Resolve-Path .\target\release).Path
-go test -tags native_integration ./go
-```
 
 ## Versioning
 

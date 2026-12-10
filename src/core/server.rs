@@ -3,6 +3,7 @@ use crate::core::channel_hub::ChannelHub;
 use crate::core::commands::Response;
 use crate::core::commands::SocketStatus;
 use crate::core::handle::ServerHandle;
+use crate::core::log::LoggingRuntime;
 use crate::core::log::init_logging;
 use crate::core::router::Router;
 use crate::core::tls;
@@ -31,6 +32,7 @@ pub struct Server {
     config_sender: watch::Sender<Config>,
     channel_hub: Arc<ChannelHub>,
     tls_acceptor: Option<TlsAcceptor>,
+    _logger: LoggingRuntime,
 }
 
 impl Server {
@@ -59,6 +61,8 @@ impl Server {
         } else {
             None
         };
+        let logger = init_logging(&config.logging_config)
+            .map_err(|_| io::Error::new(ErrorKind::Other, "Cannot init logger"))?;
         Result::Ok(Self {
             config,
             tcp_listener,
@@ -67,6 +71,7 @@ impl Server {
             config_sender,
             channel_hub: Arc::new(ChannelHub::default()),
             tls_acceptor,
+            _logger: logger,
         })
     }
 
@@ -100,9 +105,6 @@ impl Server {
         router: Router,
         shutdown: F,
     ) -> Result<(), std::io::Error> {
-        if init_logging(&self.config.logging_config).is_err() {
-            return Err(io::Error::new(ErrorKind::Other, "Cannot init logger"));
-        };
         tracing::info!(
             address = %self.config.address,
             "Server listen on"

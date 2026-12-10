@@ -72,7 +72,7 @@ where
 }
 
 pub struct LoggingRuntime {
-    _worker_guard: WorkerGuard
+    _worker_guard: WorkerGuard,
 }
 
 pub fn init_logging(
@@ -107,5 +107,7 @@ pub fn init_logging(
 
     tracing_subscriber::registry().with(fmt_layer).try_init()?;
 
-    Ok(LoggingRuntime { _worker_guard: worker_guard })
+    Ok(LoggingRuntime {
+        _worker_guard: worker_guard,
+    })
 }
