@@ -1,255 +1,538 @@
 <div align="center">
 
-# MMA Network Protocol
+# MMA Server Library
 
-**A configurable binary TCP protocol with a Rust server, C ABI and Go bindings.**
+**A Rust server library with native C ABI and Go bindings.**
 
 [English](README.md) · [Русский](README.ru.md)
 
 </div>
 
-MMA is a binary TCP protocol with two connection modes: request/response (`Once`) and persistent channel connections (`Channel`). Its framing layout is configurable: both peers must use the same `FramerConfig`, but the positions of header fields and the order of body sections can be changed for a deployment.
+MMA is a library for implementing server-side applications on the MMA server runtime. The core is written in Rust and uses Tokio for asynchronous networking. Applications can use the Rust API directly, integrate through the C ABI, or use the Go package built on top of that ABI.
+
+This README documents the server library, its lifecycle, configuration, handlers, C ABI, and language bindings. It is not a client guide or a protocol specification.
 
 ## Contents
 
-- [Features](#features)
+- [Capabilities](#capabilities)
 - [Repository layout](#repository-layout)
-- [Wire protocol](#wire-protocol)
-- [Connection model](#connection-model)
-- [Configuration](#configuration)
+- [Requirements](#requirements)
+- [Build the Rust library](#build-the-rust-library)
 - [Rust API](#rust-api)
-- [C ABI 3](#c-abi-3)
-- [Go API](#go-api)
-- [Channel delivery semantics](#channel-delivery-semantics)
-- [Security and operational limits](#security-and-operational-limits)
+  - [Minimal server](#minimal-rust-server)
+  - [Router and handlers](#router-and-handlers)
+  - [Channel handlers and server push](#channel-handlers-and-server-push)
+  - [Server lifecycle](#server-lifecycle)
+- [Configuration](#configuration)
+  - [Rust defaults](#rust-default-configuration)
+  - [Configuration fields](#configuration-fields)
+  - [Dynamic configuration](#dynamic-configuration)
+  - [TLS](#tls)
+  - [Logging](#logging)
+- [C ABI guide](#c-abi-guide)
+  - [Build and link](#build-and-link-a-c-application)
+  - [Server lifecycle](#c-server-lifecycle)
+  - [C ABI structures](#c-abi-structures)
+  - [Callbacks and memory ownership](#callbacks-and-memory-ownership)
+  - [Response completion](#completing-a-route-request)
+  - [ServerHandle](#c-serverhandle)
+  - [Status codes](#c-abi-status-codes)
+- [Go bindings](#go-bindings)
+- [Limits and operational notes](#limits-and-operational-notes)
+- [Tests and CI](#tests-and-ci)
+- [Versioning](#versioning)
 
-## Features
+## Capabilities
 
-- TCP request/response and persistent channel connections.
-- Configurable header field positions, body section ordering and option key/value ordering.
-- Async Rust server built on Tokio.
+- Asynchronous TCP server runtime built on Tokio.
+- Application route registration through `Router`.
+- Separate handlers for ordinary requests, channel messages, and channel lifecycle notifications.
+- Per-connection state management and server-wide limits for active connections and in-flight work.
+- Bounded outbound queues for channel connections.
+- Server-initiated channel messages through `ServerHandle`.
 - Optional server-side TLS using `tokio-rustls`.
-- Global in-flight request and connection limits.
-- Per-channel bounded message queues and server push through `ServerHandle`.
-- Runtime updates for the framing profile and request timeout.
-- C ABI 3 with one callback-scoped `MMA_RequestInfo` descriptor and one response descriptor.
-- Go bindings using `purego`, callback-scoped zero-copy request views and a reusable `ResponseBuilder`.
-- Native release packages for Windows x86-64, Linux x86-64, macOS x86-64 and macOS arm64.
+- Runtime updates for the settings currently supported by `ServerHandle::change_config`.
+- Rust API, C ABI, and Go bindings using `purego` (CGO is not required by the Go package).
+- Native release artifacts for Windows x86-64, Linux x86-64, macOS x86-64, and macOS arm64.
 
-MMA does not define authentication, client discovery, durable message delivery or a client implementation. The configurable layout is not encryption and must not be treated as a security boundary.
+The library provides the server runtime and integration surface. Authentication, authorization, application data validation, persistence, business logic, and application-level rate limiting belong to the application built on top of it.
 
 ## Repository layout
 
 | Path | Purpose |
 |---|---|
-| `src/config/` | Server, TLS and framing configuration |
-| `src/core/` | Request/response types, routing, server, channel hub and handle |
-| `src/network/` | Per-connection state, request handling, writer and shutdown |
-| `src/protocol/framer.rs` | Frame encoder and decoder |
-| `src/c_api.rs` | Native ABI 3 implementation |
-| `include/mma.h` | Public C ABI 3 header |
-| `go/` | Go package `github.com/Edestuss0/MMA/go` |
-| `examples/` | Rust and C server examples |
-| `tests/protocol/` | Framer encode/decode tests |
-| `.github/workflows/native-release.yml` | Tests and multi-platform native release workflow |
-| `README.ru.md` | Russian documentation |
-| `CHANGELOG.md` | English release history |
-| `CHANGELOG.ru.md` | Russian release history |
+| `src/config/` | Server, TLS, logging, and framer configuration types |
+| `src/core/server.rs` | Rust server construction, accepting connections, and shutdown |
+| `src/core/router.rs` | Route and channel handler registration and dispatch |
+| `src/core/handle.rs` | Runtime configuration updates and channel sending |
+| `src/core/channel_hub.rs` | Registry of active channel connections and their outbound queues |
+| `src/core/commands.rs` | Public request/response types and helper methods |
+| `src/network/` | Per-connection state, request dispatch, and response writer |
+| `src/protocol/framer.rs` | Internal frame encoder/decoder implementation |
+| `src/c_api.rs` | Native C ABI implementation (ABI 4) |
+| `include/mma.h` | Public C and C++ compatible header |
+| `go/` | Go package `github.com/Edestuss0/MMA/go` (`package cabi`) |
+| `examples/` | Rust and C server examples, with and without TLS |
+| `tests/` | Rust tests |
+| `.github/workflows/native-release.yml` | Rust/C/C++/Go CI and native artifact publishing |
+| `CHANGELOG.md`, `CHANGELOG.ru.md` | Release history in English and Russian |
+| `MMA_PROJECT_AUDIT_RU.md` | Technical audit of the repository snapshot used for this documentation update |
 
-## Wire protocol
+## Requirements
 
-### Logical frame
-
-A request has the logical fields:
-
-`opcode`, `version`, `req_id`, `route`, `options`, `payload`.
-
-A response contains `opcode`, `version`, `req_id`, `options` and `payload`; it has no route section.
-
-The header has `header_length` bytes. Four one-byte fields are placed at configured positions. The final 12 bytes contain three 4-byte big-endian values: `options_len`, `payload_len` and `req_id`, in an order selected by `big_bytes_config`. The body contains route, options and payload in the configured order.
-
-`*_pos` fields are 1-based. `header_length` must be at least 17 bytes. The default `FramerConfig` uses a 17-byte header; the sample Rust server in `examples/example_no_tls.rs` uses a custom 29-byte profile.
-
-### FramerConfig
-
-| Field | Meaning |
+| Component | Requirement |
 |---|---|
-| `max_message_length` | Maximum combined body size (route + options + payload), in bytes |
-| `opcode_pos`, `version_pos`, `route_len_pos`, `options_count_pos` | 1-based header positions of one-byte fields; all must be distinct and fit before the 12-byte suffix |
-| `header_length` | Header size, from 17 to 255 bytes |
-| `route_order`, `options_order`, `payload_order` | A permutation of `1`, `2`, `3` defining body section order |
-| `big_bytes_config.options_len_order` | Slot number of `options_len` in the final 12 bytes |
-| `big_bytes_config.payload_len_order` | Slot number of `payload_len` |
-| `big_bytes_config.req_id_order` | Slot number of `req_id` |
-| `options_key_first` | `true`: key then value; `false`: value then key |
+| Rust library | Stable Rust; edition 2024 |
+| C consumer | C11-compatible compiler |
+| C++ consumer | C++17-compatible compiler; the public header uses `extern "C"` guards |
+| Go package | Go 1.25.5 or newer compatible with the module's `go` directive |
+| Go native loader | `purego`; no CGO toolchain is required by the binding |
 
-Both peers must use exactly the same wire profile. A mismatch is not negotiated: the server will parse the bytes using its own configuration and will normally reject the malformed frame.
+The Go native loader currently publishes/downloads binaries for `windows/amd64`, `linux/amd64`, `darwin/amd64`, and `darwin/arm64`. Other targets can use a locally built native library only if the platform ABI and callback support are compatible; the automatic release downloader does not publish those targets.
 
-### Opcodes
+## Build the Rust library
 
-Request opcodes:
+From the repository root:
 
-| Value | Name | Meaning |
-|---:|---|---|
-| 1 | `ChannelConnect` | Start channel mode; route must be `CHANNEL_CONNECT` |
-| 2 | `Once` | Request/response operation |
-| 3 | `ChannelMessage` | Channel message or explicit disconnect |
-
-Response opcodes:
-
-| Value | Name |
-|---:|---|
-| 1 | `Ok` | Successful response |
-| 2 | `BadRequest` | Invalid request |
-| 3 | `Unauthorized` | Application authentication failure |
-| 4 | `Forbidden` | Application authorization failure |
-| 5 | `NotFound` | Unknown route |
-| 6 | `Conflict` | Connection state conflict |
-| 7 | `InternalError` | Handler/server error |
-| 8 | `ChannelMessage` | Server-to-client channel message |
-| 9 | `Shutdown` | Server shutdown notification |
-| 10 | `ChannelConnected` | Channel connection accepted |
-| 11 | `Timeout` | Request handler timeout |
-
-`MMA_VERSION` is currently `1`. It is independent of the C ABI version.
-
-### Options
-
-Each option is encoded as two 16-bit big-endian lengths followed by its key and value. Key and value are 1–65,535 bytes; a frame can contain 0–255 options. Empty key/value entries are rejected. Duplicate option keys are accepted on the wire and retain their order; application code must enforce uniqueness if required.
-
-Rust `Request` and `Response` provide raw, string, boolean and numeric option helpers. Numeric values use big-endian representation. The supported numeric helpers cover signed/unsigned 8-, 16-, 32-, 64- and 128-bit integers, plus `f32` and `f64`.
-
-## Connection model
-
-A TCP connection begins in `Fresh` state and transitions to exactly one interaction mode:
-
-```text
-Fresh -- Once ----------> Once
-Fresh -- ChannelConnect -> Channel
+```bash
+cargo fmt --all -- --check
+cargo test --locked --all-targets
+cargo build --locked --release --lib
+cargo build --locked --release --examples
 ```
 
-- In `Once`, multiple `Once` requests are accepted. Responses may complete out of order; clients must correlate them by `req_id`.
-- In `Channel`, the client sends `ChannelMessage` frames and the server may push messages through the channel queue.
-- A `ChannelConnect` request must use the reserved route `CHANNEL_CONNECT` (case-insensitive). Otherwise the server returns `BadRequest` and the connection remains fresh.
-- A `ChannelMessage` with route `CHANNEL_DISCONNECT` runs the user disconnect hook, unregisters the channel and closes the connection without a normal response.
-- Sending a request type incompatible with the established connection mode returns a state-mismatch response.
+The library crate is configured as `rlib`, `cdylib`, and `staticlib`:
 
-The connection context serializes state transitions. Request handlers run as in-flight Tokio tasks, bounded by the server-wide `max_in_flight` semaphore.
+```toml
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+```
 
-The user disconnect hook is not a reliable transport-close notification: a peer that disappears abruptly (EOF/reset) has its channel unregistered, but the user hook is not called for that abnormal close. Release per-connection application state accordingly; do not rely on the hook alone.
-
-## Configuration
-
-### Rust defaults
-
-`Config::default()` currently sets:
-
-| Setting | Rust default |
-|---|---:|
-| Bind address | `0.0.0.0:8080` |
-| `max_batch` | 255 |
-| `max_in_flight` | 1,024 |
-| `max_connections` | 1,024 |
-| `max_message_length` | 10,000,000 bytes |
-| `drain_timeout` | 2 s |
-| `shutdown_grace` | 10 s |
-| `request_timeout` | 10 s |
-| `write_timeout` | 10 s |
-| `socket_backoff` | 1 ms (maximum accepted value: 1 s) |
-| TLS | disabled |
-
-`Config::validate()` rejects zero connection/request/batch limits, port 0, invalid framing configuration, zero drain/shutdown/request/write timeouts and socket backoff above one second.
-
-### C and Go defaults
-
-Native C defaults are not identical to `Config::default()`:
-
-| Setting | `mma_server_config_default()` |
-|---|---:|
-| Bind address | `0.0.0.0:8080` |
-| `max_batch` | 16 |
-| `max_in_flight` | 1,024 |
-| `max_connections` | 128,000 |
-| `drain_timeout_ms` | 2,000 |
-| `shutdown_grace_ms` | 10,000 |
-| `request_timeout_ms` | 10,000 |
-| `write_timeout_ms` | 10,000 |
-| `socket_backoff_us` | 1,000 |
-| TLS | disabled |
-
-`DefaultServerConfig()` in Go obtains these native defaults. Therefore Go callers get the C defaults, not the Rust `Config::default()` values.
-
-All C timeout fields ending in `_ms` are milliseconds; `socket_backoff_us` is microseconds. Go uses `time.Duration`.
-
-### Dynamic configuration
-
-`ServerHandle::change_config`, `mma_server_handle_change_config` and Go `ServerHandle.ChangeConfig` allow updating the framing profile and `request_timeout` while the server is running. Binding address, connection and in-flight limits, batch size, drain/shutdown/write timeouts, socket backoff and TLS settings require a server restart and are rejected by the current implementation.
-
-TLS is configured before server construction. Do not start a plaintext server and expect a later `ChangeConfig` call to turn TLS on.
+Typical release outputs include `libMMA.so` on Linux, `libMMA.dylib` on macOS, and `MMA.dll` plus the MSVC import library on Windows. The public C header is `include/mma.h`.
 
 ## Rust API
 
-Minimal server:
+The Rust API is exposed through the public `config`, `core`, and `protocol` modules. A typical application creates a `Config`, constructs a `Server`, registers handlers in a `Router`, and runs the server.
+
+### Minimal Rust server
+
+For a local application using a path dependency:
+
+```toml
+[dependencies]
+MMA = { path = "../MMA" }
+bytes = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+A minimal route:
 
 ```rust
-use bytes::Bytes;
-use MMA::config::config::Config;
-use MMA::core::{
-    commands::{Request, Response},
-    router::Router,
-    server::Server,
-};
+use std::error::Error;
 
-async fn echo(request: Request, mut response: Response) -> Response {
-    response.payload = Bytes::clone(&request.payload);
-    response
-}
+use MMA::config::config::Config;
+use MMA::core::router::Router;
+use MMA::core::server::Server;
 
 #[tokio::main]
-async fn main() -> std::io::Result<()> {
-    let mut server = Server::new(Config::default()).await?;
+async fn main() -> Result<(), Box<dyn Error>> {
+    let config = Config {
+        address: "127.0.0.1:8080".parse()?,
+        ..Config::default()
+    };
+
+    let mut server = Server::new(config).await?;
     let mut router = Router::new();
-    router.register_route("ECHO".to_owned(), echo).expect("valid route");
-    server.run(router).await
+
+    router.register_route("echo".to_owned(), |request, mut response| async move {
+        response.payload = request.payload;
+        response
+    })?;
+
+    server.run(router).await?;
+    Ok(())
 }
 ```
 
-Use `ServerHandle` for channel sends and configuration changes:
+`Server::new` validates the configuration and binds the TCP listener. It can therefore return an error before `run` is called, for example when the address is unavailable. `run` then accepts connections and runs until Ctrl+C or server cancellation.
 
-- `send_to_channel(id, response).await` waits for queue capacity.
-- `try_send_to_channel(id, response)` does not wait and can return an error when a target queue is full.
-- `id == 0` broadcasts to all currently connected channels.
+### Router and handlers
 
-See `examples/example_no_tls.rs` for the complete route/channel example. For TLS, construct `Config` with `tls_config: Some(TlsConfig { ... })` before calling `Server::new`.
+`Router::new()` creates an empty router. Register handlers before passing the router to `Server::run` or `Server::run_until`.
 
-## C ABI 3
+#### Ordinary route
 
-The public declarations are in [`include/mma.h`](include/mma.h). The runtime ABI version is returned by `mma_abi_version()` and is currently `3`; the header also defines `MMA_ABI_VERSION` as `3`.
+```rust
+router.register_route("calculate".to_owned(), |request, mut response| async move {
+    let Some(input) = request.payload_str() else {
+        response.set_status(MMA::core::commands::ResponseOpcode::BadRequest);
+        response.payload = bytes::Bytes::from("Expected UTF-8 input");
+        return response;
+    };
 
-### One request descriptor
-
-```c
-typedef struct MMA_OptionInfo {
-    const uint8_t *key;
-    size_t key_len;
-    const uint8_t *value;
-    size_t value_len;
-} MMA_OptionInfo;
-
-typedef struct MMA_RequestInfo {
-    const uint8_t *route;
-    size_t route_len;
-    uint8_t opcode;
-    uint8_t version;
-    uint32_t request_id;
-    const uint8_t *payload;
-    size_t payload_len;
-    const MMA_OptionInfo *options;
-    size_t options_count;
-} MMA_RequestInfo;
+    response.payload = bytes::Bytes::from(input.to_uppercase());
+    response
+})?;
 ```
 
-Route callback:
+The handler receives an owned `Request` and an initial `Response`. It returns a `Future<Output = Response>`. The closure and returned future must satisfy the `Send + Sync + 'static` bounds required by the router.
+
+A missing route is answered with `NotFound`. A handler panic is contained by the request handling path and is converted to an internal-error response. The application should still validate all input and handle its own expected errors explicitly.
+
+`Request` exposes:
+
+- `headers` — request metadata;
+- `route: Bytes` — the selected route name;
+- `payload: Bytes` — request payload;
+- `options: Vec<(Bytes, Bytes)>` — request options.
+
+Convenience accessors include `payload_str`, `get_option_raw`, `get_option_str`, `get_option_bool`, and typed numeric getters (`i8`/`u8`, `i16`/`u16`, `i32`/`u32`, `i64`/`u64`, `i128`/`u128`, `f32`, and `f64`). Typed numeric accessors return `Option`; absent values or values that cannot be converted do not panic.
+
+`Response::new(request_id, route)` creates a response with the default success status. The response can be modified through its public fields and helpers:
+
+- `set_status(ResponseOpcode)`;
+- `set_payload(Bytes)`;
+- `set_route(Bytes)`;
+- `set_option_raw`, `set_option_str`, `set_option_bool`;
+- typed numeric setters for integer and floating-point values.
+
+Setting an option with an existing key replaces its previous value; it does not append another value with the same key.
+
+Route names must be non-empty and no longer than 255 UTF-8 bytes. Duplicate route names are rejected across ordinary routes and channel handlers. The reserved names `CHANNEL_CONNECT` and `CHANNEL_DISCONNECT` cannot be registered as application routes.
+
+### Channel handlers and server push
+
+Use `register_channel_handler` for application messages received on an established channel connection:
+
+```rust
+let handle = server.handle();
+
+router.register_channel_handler("chat_send".to_owned(), {
+    let handle = handle.clone();
+
+    move |request, connection_id| {
+        let handle = handle.clone();
+        async move {
+            let mut response = MMA::core::commands::Response::new(
+                request.headers.req_id,
+                bytes::Bytes::from_static(b"chat_send"),
+            );
+            response.payload = request.payload;
+
+            // Example: send to the originating connection.
+            let _ = handle.send_to_channel(connection_id, response).await;
+        }
+    }
+})?;
+```
+
+The channel callback returns `()`: successful channel handling does not produce a normal route response. A missing channel route or a rejected request can still produce an error response.
+
+Lifecycle hooks are registered separately:
+
+```rust
+router.register_on_channel_connect_handler(|request, connection_id| async move {
+    tracing::info!(connection_id, "Channel connected");
+});
+
+router.register_on_channel_disconnect_handler(|request, connection_id| async move {
+    tracing::info!(connection_id, "Channel disconnected");
+});
+```
+
+The connect hook runs during channel setup. The disconnect hook is associated with the explicit channel-disconnect handling path; transport closure also removes the channel from the hub, but the current connection cleanup path does not consistently invoke the user disconnect hook for every transport failure. Applications that require a guaranteed lifecycle notification should account for this limitation.
+
+`ServerHandle` provides two outbound methods:
+
+```rust
+handle.send_to_channel(connection_id, response).await?;
+handle.try_send_to_channel(connection_id, response)?;
+```
+
+- A non-zero ID targets one active channel connection.
+- ID `0` means broadcast to registered channel connections.
+- `send_to_channel` awaits queue capacity. Broadcast is currently sequential, so a channel with a full queue can delay delivery to later channels.
+- `try_send_to_channel` does not wait. A broadcast can be partially delivered; the method returns an error containing the accepted/total count when one or more queues reject the message.
+
+Each channel connection currently has a bounded outbound queue with capacity 256. A full queue is backpressure, not durable storage; the library does not persist messages for disconnected clients.
+
+### Server lifecycle
+
+`Server` exposes:
+
+| Method | Behavior |
+|---|---|
+| `Server::new(config).await` | Validate configuration and bind a TCP listener |
+| `Server::from_listener(config, listener)` | Construct a server around an already-bound Tokio listener |
+| `server.handle()` | Cloneable handle for configuration updates and channel sending |
+| `server.local_addr()` | Return the listener's local socket address |
+| `server.run(router).await` | Run until Ctrl+C or cancellation |
+| `server.run_until(router, shutdown).await` | Run until the supplied future completes or the server is cancelled |
+| `server.shutdown_token()` | Obtain a cancellation token |
+| `server.shutdown_server()` | Cancel the server's stop token |
+
+The listener is created before the server starts accepting connections. Register all routes before calling `run`/`run_until`. The `Router` is then shared by active connections.
+
+## Configuration
+
+The primary configuration type is `MMA::config::config::Config`. Start from `Config::default()` and override only the settings that the application needs. `Config::validate()` is also public.
+
+### Rust default configuration
+
+`Config::default()` currently uses:
+
+| Setting | Default |
+|---|---:|
+| Address | `0.0.0.0:8080` |
+| `max_batch` | `255` |
+| `max_in_flight` | `1_024` |
+| `max_connections` | `1_024` |
+| `drain_timeout` | `2s` |
+| `shutdown_grace` | `10s` |
+| `request_timeout` | `10s` |
+| `write_timeout` | `10s` |
+| `socket_backoff` | `1ms` |
+| TLS | Disabled |
+| Logging | Enabled, `WARN`, target shown, ANSI disabled, lossy queue, capacity `32_768` |
+
+**C ABI defaults are not identical to Rust defaults.** `mma_server_config_default()` currently supplies `max_batch = 16`, `max_in_flight = 1_024`, and `max_connections = 128_000`. The Go `DefaultServerConfig()` function reads these C ABI defaults. Do not assume the Rust and C/Go default limits are interchangeable.
+
+### Configuration fields
+
+| Field | Purpose and behavior |
+|---|---|
+| `address` | Local IP address and TCP port. Use an IP socket address; DNS resolution is not performed by the C ABI. |
+| `frame_config` | Configuration passed to the internal request/response framing component. Use the default unless the deployed clients are configured consistently. This README does not describe the protocol's binary representation. |
+| `max_batch` | Maximum number of queued responses the writer attempts to send before flushing a batch. Must be greater than zero. |
+| `max_in_flight` | Server-wide semaphore limit for concurrently processed request work. Must be greater than zero. |
+| `max_connections` | Maximum number of accepted active connections. Additional sockets are closed when no connection permit is available. Must be greater than zero. |
+| `drain_timeout` | Maximum wait for the response writer to finish during connection cleanup. |
+| `shutdown_grace` | Grace period for outstanding request tasks during server shutdown. |
+| `request_timeout` | Maximum time allowed for request handling. |
+| `write_timeout` | Timeout applied to writer batches/flush and writer close. |
+| `socket_backoff` | Delay before retrying after an accept error. Must be non-zero and no greater than one second. |
+| `tls_config` | `None` disables TLS; `Some(TlsConfig)` enables server-side TLS. |
+| `logging_config` | Initial logging filter and non-blocking writer settings. See [Logging](#logging) for current limitations. |
+
+Timeouts must be non-zero. `max_batch`, `max_in_flight`, `max_connections`, and the configured message-size limit must also be valid non-zero values. Configuration validation returns an error before the server is started when a value is invalid.
+
+### Dynamic configuration
+
+Obtain a handle and submit a complete new `Config`:
+
+```rust
+let handle = server.handle();
+let mut next = current_config.clone();
+next.request_timeout = std::time::Duration::from_secs(15);
+
+handle.change_config(next)?;
+```
+
+`change_config` validates the new configuration and rejects changes to fields that require rebuilding server resources.
+
+The current implementation allows runtime changes to:
+
+- `frame_config`;
+- `request_timeout`.
+
+The following fields are immutable after server construction/start and are rejected when changed:
+
+- `address`;
+- `max_connections` and `max_in_flight`;
+- `max_batch`;
+- `write_timeout`;
+- `socket_backoff`;
+- `drain_timeout` and `shutdown_grace`;
+- `tls_config`.
+
+`logging_config` is not currently wired to a runtime logging watcher. Do not rely on changing it through `change_config` to reconfigure an already initialized logger. For the same reason, treat logging settings as startup settings in this release.
+
+The listener, semaphores, TLS acceptor, and writer are created from startup configuration. This is why the corresponding settings cannot be changed through the handle.
+
+A runtime change to the framing configuration is delivered to existing connections through Tokio `watch` and the per-connection framer state. Applications must coordinate any such change with their clients; `watch` distributes the latest configuration value and is not a protocol-level transition handshake.
+
+### TLS
+
+Rust configuration:
+
+```rust
+use std::time::Duration;
+use MMA::config::config::{Config, TlsConfig};
+
+let config = Config {
+    tls_config: Some(TlsConfig {
+        tls_certificate_path: "./certs/server.crt".to_owned(),
+        tls_key_path: "./certs/server.key".to_owned(),
+        tls_handshake_timeout: Duration::from_secs(10),
+    }),
+    ..Config::default()
+};
+```
+
+The certificate and private key are read by the server process. The current TLS configuration uses server authentication only (`with_no_client_auth`): it does not request or validate client certificates. The handshake timeout must be non-zero. Certificate/key loading errors are reported during server construction.
+
+### Logging
+
+`LoggingConfig` currently contains:
+
+| Field | Meaning |
+|---|---|
+| `enabled` | Enable or disable accepted events |
+| `level` | `Error`, `Warn`, `Info`, `Debug`, or `Trace` |
+| `show_target` | Include the event target/module |
+| `ansi` | Enable ANSI formatting |
+| `queue_capacity` | Non-blocking writer queue capacity; must be non-zero |
+| `lossy` | Allow the writer queue to drop events rather than block producers when full |
+
+The current `init_logging` implementation writes to stdout. It installs a process-global subscriber from `Server::run_until`, so it is not a per-connection facility and should only be initialized once in a process.
+
+**Known implementation limitation:** the current `init_logging` function creates a `WorkerGuard` as a local variable and drops it before returning. The guard must be retained for the lifetime of the application for `tracing-appender`'s non-blocking worker to remain correctly managed. Runtime updates to `LoggingConfig` are also not connected to the server's `watch` channel. Fix these points before relying on non-blocking logging or runtime log-level changes in production.
+
+## C ABI guide
+
+The public native interface is defined by [`include/mma.h`](include/mma.h). The current runtime ABI version is **4**. Always check the library/header pair with `mma_abi_version()` and `MMA_ABI_VERSION`; do not combine a header and native library from different ABI versions.
+
+### Build and link a C application
+
+Build the shared library:
+
+```bash
+cargo build --locked --release --lib
+```
+
+Linux example:
+
+```bash
+cc -std=c11 -Wall -Wextra -Wpedantic -Werror \
+  -I include examples/example_no_tls.c \
+  -L target/release \
+  -Wl,-rpath,"$PWD/target/release" \
+  -lMMA -pthread \
+  -o target/example_no_tls
+```
+
+The repository contains `examples/example_no_tls.c` and `examples/example_with_tls.c`. The CI workflow compiles both against ABI 4 and checks that `mma.h` is also accepted by a C++17 compiler.
+
+### C server lifecycle
+
+The normal lifecycle is:
+
+1. Call `mma_abi_version()` and compare it with `MMA_ABI_VERSION`.
+2. Initialize `MMA_ServerConfig` with `mma_server_config_default()`.
+3. Change the required fields. Set `tls_config` to `NULL` when TLS is disabled.
+4. Call `mma_server_create()`.
+5. Register all route, channel, and lifecycle callbacks.
+6. Call `mma_server_start()`.
+7. After successful start, obtain `MMA_ServerHandle` with `mma_server_get_handle()` if the application needs server push or runtime configuration changes.
+8. On shutdown, call `mma_server_stop()` from an application-owned thread, then `mma_server_destroy_checked()` (or `mma_server_destroy()` when the caller has ensured the context is valid).
+9. Destroy each separately acquired `MMA_ServerHandle` with `mma_server_handle_destroy()` after no operation can still use it.
+
+`mma_server_create()` creates the opaque server object; the C ABI server binds and starts its Tokio runtime during `mma_server_start()`. The C ABI owns the runtime thread. The C/C++ application does not need to create a Tokio runtime.
+
+A compact lifecycle example:
+
+```c
+#include "mma.h"
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+static void echo_route(
+    MMA_CompletionToken *token,
+    const MMA_RequestInfo *request,
+    void *user_data
+) {
+    (void)user_data;
+
+    MMA_ResponseInfo response = {0};
+    response.opcode = MMA_RESPONSE_OK;
+    response.route = request->route;
+    response.route_len = request->route_len;
+    response.payload = request->payload;
+    response.payload_len = request->payload_len;
+    response.options = request->options;
+    response.options_count = request->options_count;
+
+    int32_t status = mma_request_complete(token, &response);
+    if (status != MMA_OK) {
+        fprintf(stderr, "mma_request_complete failed: %d\n", (int)status);
+    }
+}
+
+int main(void) {
+    MMA_ServerConfig config;
+    MMA_Server *server = NULL;
+
+    if (mma_abi_version() != MMA_ABI_VERSION) {
+        return 1;
+    }
+    if (mma_server_config_default(&config) != MMA_OK) {
+        return 1;
+    }
+
+    config.bind_ip = "127.0.0.1";
+    config.port = 8080;
+
+    if (mma_server_create(&config, &server) != MMA_OK) {
+        return 1;
+    }
+    if (mma_server_register_route(
+            server, (const uint8_t *)"echo", 4, echo_route, NULL) != MMA_OK) {
+        mma_server_destroy(server);
+        return 1;
+    }
+    if (mma_server_start(server) != MMA_OK) {
+        mma_server_destroy(server);
+        return 1;
+    }
+
+    /* Wait for the application's shutdown signal here. */
+
+    int32_t stop_status = mma_server_stop(server);
+    int32_t destroy_status = mma_server_destroy_checked(server);
+    return stop_status == MMA_OK && destroy_status == MMA_OK ? 0 : 1;
+}
+```
+
+The example deliberately returns from the callback only after calling `mma_request_complete`. A production application must also provide a real shutdown wait and handle all returned status codes.
+
+### C ABI structures
+
+The public header defines the following types:
+
+| Type | Purpose |
+|---|---|
+| `MMA_Server` | Opaque server instance; allocate it only through `mma_server_create` |
+| `MMA_ServerHandle` | Opaque handle for channel sending and permitted runtime updates |
+| `MMA_CompletionToken` | Opaque callback-scoped route completion token |
+| `MMA_ServerConfig` | Startup and runtime configuration passed by value through a pointer |
+| `MMA_TLSConfig` | Certificate/key paths and handshake timeout |
+| `MMA_LoggingConfig` | Initial logging settings |
+| `MMA_FramerConfig` | Settings passed to the server's framing component; see the matching client configuration |
+| `MMA_BigBytesConfig` | Nested numeric settings used by the framing component |
+| `MMA_OptionInfo` | Borrowed key/value option descriptor |
+| `MMA_RequestInfo` | Unified request descriptor for route, channel, and lifecycle callbacks |
+| `MMA_ResponseInfo` | Borrowed response descriptor consumed during completion/send |
+
+Important public fields:
+
+| Structure | Fields | Meaning |
+|---|---|---|
+| `MMA_ServerConfig` | `bind_ip`, `port` | Local IP literal and TCP port; port `0` requests an OS-selected port. |
+| `MMA_ServerConfig` | `tls_config` | Optional pointer to `MMA_TLSConfig`; `NULL` disables TLS. |
+| `MMA_ServerConfig` | `drain_timeout_ms`, `shutdown_grace_ms`, `request_timeout_ms`, `write_timeout_ms` | Timeout values in milliseconds. |
+| `MMA_ServerConfig` | `socket_backoff_us` | Accept-error retry delay in microseconds. |
+| `MMA_ServerConfig` | `framer` | Settings passed to the internal framing component. |
+| `MMA_ServerConfig` | `max_batch`, `max_in_flight`, `max_connections` | Writer batch and server-wide concurrency/connection limits. |
+| `MMA_ServerConfig` | `logging_config` | Initial logging configuration. |
+| `MMA_TLSConfig` | `tls_certificate_path`, `tls_key_path`, `tls_handshake_timeout` | PEM certificate path, private-key path and handshake timeout in milliseconds. |
+| `MMA_LoggingConfig` | `queue_capacity`, `enabled`, `level`, `show_target`, `ansi`, `lossy` | Non-blocking writer queue and initial logging filter/formatting settings. Boolean fields are represented as `uint8_t` values `0` or `1`. |
+| `MMA_OptionInfo` | `key`, `value`, `key_len`, `value_len` | Borrowed byte views for one option. Lengths are `uint16_t`. |
+| `MMA_RequestInfo` | `route`, `payload`, `options` | Borrowed pointers to request data and option descriptors. |
+| `MMA_RequestInfo` | `payload_len`, `request_id`, `route_len`, `opcode`, `version`, `options_count` | Request metadata and lengths. |
+| `MMA_ResponseInfo` | `route`, `payload`, `options`, `payload_len`, `opcode`, `route_len`, `options_count` | Response data and metadata passed to completion or channel sending. |
+
+The callback typedefs are:
 
 ```c
 typedef void (*MMA_RouteCallback)(
@@ -257,11 +540,7 @@ typedef void (*MMA_RouteCallback)(
     const MMA_RequestInfo *request,
     void *user_data
 );
-```
 
-Channel/lifecycle callback:
-
-```c
 typedef void (*MMA_ChannelCallback)(
     const MMA_RequestInfo *request,
     uint32_t connection_id,
@@ -269,153 +548,192 @@ typedef void (*MMA_ChannelCallback)(
 );
 ```
 
-A route callback completes its response exactly once before returning:
+`bind_ip` must contain an IP address literal; the native layer does not resolve DNS names. `mma_server_create()` copies configuration strings into native-owned configuration data, so their storage only needs to remain valid for the duration of that call. Callback `user_data` has a different lifetime: it remains application-owned and must stay valid until callbacks can no longer run.
+
+All `MMA_ServerConfig` timeout fields ending in `_ms` are milliseconds. `socket_backoff_us` is in microseconds. `MMA_TLSConfig.tls_handshake_timeout` is in milliseconds. `port` is a `uint16_t`; port `0` asks the operating system to select a port, which can be read after startup with `mma_server_local_port()`.
+
+The C ABI defaults differ from Rust `Config::default()`. The current values returned by `mma_server_config_default()` include:
+
+| Field | C ABI default |
+|---|---:|
+| `bind_ip` / `port` | `0.0.0.0:8080` |
+| `max_batch` | `16` |
+| `max_in_flight` | `1_024` |
+| `max_connections` | `128_000` |
+| `drain_timeout_ms` | `2_000` |
+| `shutdown_grace_ms` | `10_000` |
+| `request_timeout_ms` | `10_000` |
+| `write_timeout_ms` | `10_000` |
+| `socket_backoff_us` | `1_000` |
+| `logging_config.queue_capacity` | `32_768` |
+| `logging_config.enabled` | `1` |
+| `logging_config.level` | `2` (`WARN`) |
+| `logging_config.show_target` | `1` |
+| `logging_config.ansi` | `0` |
+| `logging_config.lossy` | `1` |
+| TLS | Disabled (`NULL`) |
+
+Always call `mma_server_config_default()` and modify the returned structure rather than constructing it from zero unless every required field is intentionally populated. `mma_server_create()` validates pointers, IP address, TLS configuration, logging values, limits, and framer settings.
+
+### Exported C functions
+
+| Function | Purpose |
+|---|---|
+| `mma_abi_version()` | Return the native ABI version (`4`) |
+| `mma_server_config_default(out)` | Fill the default server configuration |
+| `mma_server_create(config, out)` | Allocate an opaque server object |
+| `mma_server_register_route(...)` | Register a route callback before start |
+| `mma_server_register_channel_handler(...)` | Register an application channel callback before start |
+| `mma_server_register_on_channel_connect_handler(...)` | Register the channel-connect lifecycle callback |
+| `mma_server_register_on_channel_disconnect_handler(...)` | Register the channel-disconnect lifecycle callback |
+| `mma_server_start(server)` | Start the native runtime and listener |
+| `mma_server_local_port(server, out)` | Read the bound TCP port |
+| `mma_server_get_handle(server, out)` | Obtain a separately owned handle after successful start |
+| `mma_request_complete(token, response)` | Complete the current route callback |
+| `mma_server_handle_send_to_channel(...)` | Non-blocking channel send; ID `0` broadcasts |
+| `mma_server_handle_change_config(...)` | Request a permitted runtime configuration update |
+| `mma_server_handle_destroy(handle)` | Destroy a separately owned handle |
+| `mma_server_stop(server)` | Request shutdown and join the runtime thread |
+| `mma_server_destroy_checked(server)` | Stop and destroy with callback-context protection |
+| `mma_server_destroy(server)` | Convenience destroy function; ignores the checked status |
+
+### Callbacks and memory ownership
+
+The C ABI callback contract is strict:
+
+- Route callbacks receive `MMA_CompletionToken *`, `const MMA_RequestInfo *`, and `user_data`.
+- Channel and lifecycle callbacks receive `const MMA_RequestInfo *`, a `connection_id`, and `user_data`.
+- All callbacks execute synchronously on a Tokio runtime worker. Keep them short and non-blocking. Blocking C code occupies a runtime worker; the request timeout cannot forcibly interrupt a blocked foreign callback.
+- Request pointers, option descriptors, route/payload buffers, and the completion token are borrowed. They are valid only until the current callback returns.
+- Do not save request pointers or pass them to another thread. Copy the data you need before returning.
+- `user_data` is not owned or freed by MMA. Keep it valid and synchronize concurrent access for the entire period in which callbacks can run.
+- Do not throw C++ exceptions or unwind across the callback boundary.
+- Route callbacks must call `mma_request_complete()` exactly once before returning. Calling it from another thread or outside the active callback returns `MMA_CALLBACK_CONTEXT`.
+- Channel and lifecycle callbacks are notifications; they do not complete a route response.
+
+`MMA_ResponseInfo` is a borrowed descriptor. The library consumes its route, payload, and option data during `mma_request_complete()` or the channel-send call; the caller may use stack-owned descriptors as long as the pointed-to data remains valid until that function returns.
+
+Calls that access the same `MMA_Server` object (create/register/start/local_port/get_handle/stop/destroy) must be externally serialized. Do not stop or destroy the server from one of its callbacks. A callback may request cancellation, but an application-owned thread must later call stop/destroy to join the runtime.
+
+`MMA_ServerHandle` operations may be called concurrently while the handle remains alive. Its destruction must not race with send or configuration-update operations.
+
+### Completing a route request
+
+A route callback must construct a stack-owned `MMA_ResponseInfo`, then call:
 
 ```c
-MMA_ResponseInfo response = {
-    .opcode = MMA_RESPONSE_OK,
-    .payload = request->payload,
-    .payload_len = request->payload_len,
-    .options = NULL,
-    .options_count = 0,
-};
 int32_t status = mma_request_complete(token, &response);
 ```
 
-The example illustrates the descriptor contract; production code must check the return code and keep response memory valid through the call.
+The response's request ID is taken from the active completion token; it is not a field in `MMA_ResponseInfo`. The server sets the response version. Set the desired status in `response.opcode`; set `route`, `route_len`, `payload`, `payload_len`, `options`, and `options_count` as needed.
 
-### Lifetime and execution rules
+The request and token cannot be retained for asynchronous completion. If the application needs long-running work, copy the required request data and schedule it in an application-owned executor; the C route callback still needs to complete synchronously before it returns.
 
-- `MMA_RequestInfo`, its route/payload pointers, the option array and the option key/value pointers are borrowed. They are valid only until the corresponding callback returns.
-- `MMA_CompletionToken` is callback-scoped and thread-scoped. Use it only in the route callback that received it. Do not keep it, pass it to a goroutine or call it after callback return.
-- `mma_request_complete()` copies response data before returning, except when payload pointer and length exactly match the original request payload; in that case the Rust implementation shares the original `Bytes` allocation.
-- Route/channel/lifecycle callbacks execute synchronously on Tokio worker threads. Do not block or perform long CPU work inside them.
-- Channel and lifecycle callbacks are notifications and do not produce route responses.
-- Do not stop or destroy a server from one of its own callbacks. Stop/destroy from an external thread so the runtime can be joined.
-- A server handle is obtained only after `mma_server_start()` returns `MMA_OK`. Its lifetime is independent; do not destroy it while another operation is using it.
+### C ServerHandle
 
-ABI 3 removes the old retained-request API (`MMA_Request`, `mma_request_retain/release`, getters), opaque response construction (`MMA_Response`, `mma_response_new`, setters) and asynchronous route completion after callback return. C applications must be rebuilt against the matching ABI 3 header and library.
+Obtain the handle after `mma_server_start()` succeeds:
 
-## Go API
-
-The Go module is the repository root module:
-
-```go
-module github.com/Edestuss0/MMA
-
-go 1.25.5
-```
-
-The package import path is:
-
-```go
-import cabi "github.com/Edestuss0/MMA/go"
-```
-
-Go 1.25.5 or newer is required by the current `go.mod`. The binding uses `github.com/ebitengine/purego` and requires the matching ABI 3 native library. It supports the native targets handled by the loader: Windows amd64, Linux amd64, macOS amd64 and macOS arm64.
-
-### Minimal Go server
-
-```go
-package main
-
-import (
-    "log"
-
-    cabi "github.com/Edestuss0/MMA/go"
-)
-
-func main() {
-    config, err := cabi.DefaultServerConfig()
-    if err != nil { log.Fatal(err) }
-
-    server, err := cabi.NewServer(config)
-    if err != nil { log.Fatal(err) }
-    defer server.Close()
-
-    if err := server.RegisterRoute("ECHO", func(
-        request *cabi.RequestInfo,
-        response *cabi.ResponseBuilder,
-    ) error {
-        // Same borrowed payload pointer: native completion can reuse Rust Bytes.
-        return response.SetPayload(request.Payload)
-    }); err != nil {
-        log.Fatal(err)
-    }
-
-    if err := server.Start(); err != nil { log.Fatal(err) }
-
-    port, err := server.BoundPort()
-    if err != nil { log.Fatal(err) }
-    log.Printf("MMA listening on :%d", port)
-
-    // Keep the process alive here; call Stop/Close from the controlling goroutine.
-    select {}
+```c
+MMA_ServerHandle *handle = NULL;
+if (mma_server_get_handle(server, &handle) != MMA_OK) {
+    /* handle acquisition failed */
 }
 ```
 
-For TLS, use `NewServerWithTLS(config, cabi.TLSConfig{CertificatePath: ..., KeyPath: ..., HandshakeTimeout: ...})`.
+Channel send:
 
-### Go request and response model
+```c
+MMA_ResponseInfo message = {0};
+message.opcode = MMA_RESPONSE_CHANNEL_MESSAGE;
+message.route = (const uint8_t *)"notification";
+message.route_len = (uint8_t)strlen("notification");
+message.payload = payload;
+message.payload_len = (uint32_t)payload_len;
 
-- `RequestInfo` is the only public request representation. Its `Route`, `Payload` and `Options` are borrowed views during synchronous callbacks. Treat `Payload` as read-only.
-- Call `request.Clone()` before retaining a request, mutating payload bytes or passing it to another goroutine. `Clone()` produces owned data.
-- `RouteHandler` is synchronous: `func(*RequestInfo, *ResponseBuilder) error`. It must finish the response before returning.
-- `ChannelHandler` is synchronous and returns an error for logging/diagnostics; it does not produce a route response.
-- `RegisterAsyncChannelHandler` and async lifecycle registrations clone the request and dispatch each callback on a Go goroutine. They are not a bounded worker pool. For high-volume work, use a bounded application queue and an explicit overload policy.
-- There is no asynchronous route handler in ABI 3. Deferring route completion would require a separate native deferred-completion contract; retaining a `RequestInfo` or `CompletionToken` is not safe.
-- `ResponseBuilder.SetPayload(request.Payload)` can use the zero-copy ECHO path when pointer and length are unchanged. Short payloads can be stored in its inline buffer; other response payloads are copied by Rust during completion.
-- `ResponseBuilder.SetPayloadString` avoids a Go string-to-byte conversion; the string must remain live until the synchronous native completion returns (the builder handles this).
-- `ResponseBuilder.AddOption` stores native descriptors for option strings; the Go side keeps the source strings live through completion.
-
-### Native library discovery
-
-Set `MMA_NATIVE_DIR` to the directory containing the native library if it is not in the default search locations:
-
-PowerShell:
-
-```powershell
-$env:MMA_NATIVE_DIR = "E:\projects\messanger\MMA\target\release"
-go run .\cmd\server
+int32_t status = mma_server_handle_send_to_channel(
+    handle, connection_id, request_id, &message
+);
 ```
 
-The loader resolves `mma_abi_version` first and rejects anything other than ABI 3 before binding the remaining symbols. A library from release `v0.2.1` is ABI 2 and is not compatible with the current Go package. When `MMA_NATIVE_DIR` is unset, the loader selects a versioned GitHub Release asset from `MMA_NATIVE_VERSION` or Go build information, caches it and verifies its SHA-256 file. When build information is unavailable it falls back to `latest`; therefore local development builds must set `MMA_NATIVE_DIR` to the matching freshly built library. `MMA_NATIVE_REFRESH=1` forces a refresh of a cached `latest` asset.
+The native C API uses a non-blocking channel send. A full outbound queue, unknown connection ID, or partially failed broadcast is reported as `MMA_SERVER_ERROR`. ID `0` broadcasts to registered channels.
 
-See [`go/README.md`](go/README.md) for the complete Go API reference, configuration fields, lifecycle, errors and examples.
+For runtime configuration, build a full `MMA_ServerConfig` that preserves all immutable startup values and call `mma_server_handle_change_config()`. The current server accepts changes to the framing configuration and request timeout; startup-bound resources and limits cannot be changed through this API.
 
-## Channel delivery semantics
+### C ABI status codes
 
-Each channel connection has a bounded queue of 256 responses.
+| Code | Constant | Meaning |
+|---:|---|---|
+| `0` | `MMA_OK` | Success |
+| `-1` | `MMA_INVALID_ARGUMENT` | Invalid pointer or argument |
+| `-2` | `MMA_INVALID_CONFIG` | Configuration rejected |
+| `-3` | `MMA_SERVER_ERROR` | Server operation failed |
+| `-4` | `MMA_SERVER_ALREADY_STARTED` | Operation is not valid after start or server already started |
+| `-5` | `MMA_REQUEST_ALREADY_COMPLETED` | The active request was already completed |
+| `-6` | `MMA_REQUEST_CANCELLED` | Request was cancelled or timed out |
+| `-7` | `MMA_CALLBACK_CONTEXT` | Operation requires an external/non-callback context |
 
-- Sending to a non-zero connection ID targets that channel only. Unknown IDs and closed/full queues return an error.
-- Sending to ID `0` broadcasts to all currently registered channels.
-- Rust `send_to_channel()` waits for each channel queue in sequence. A slow or non-reading client can therefore delay the broadcast to later clients.
-- `try_send_to_channel()` and the C/Go non-blocking handle send do not wait. A broadcast may be partially accepted; the function reports an error, but messages already enqueued are not rolled back.
-- The channel queue is not durable storage. There is no retry, replay or exactly-once delivery guarantee.
+The exact callback and ownership rules in `include/mma.h` are normative. Read that header alongside this guide when integrating from C or C++.
 
-Channel IDs are non-zero and duplicate registrations are rejected.
+## Go bindings
 
-## Security and operational limits
+The Go package is in [`go/`](go/). Its import path is `github.com/Edestuss0/MMA/go`; the package name is `cabi`. The Go guide is available in [English](go/README.md) and [Russian](go/README.ru.md).
 
-- TLS is optional and server-side only. There is no built-in client authentication, application authentication, authorization policy or replay protection.
-- Use a trusted certificate chain and verify the server name on the client side. Do not commit private keys.
-- The layout is obfuscation, not encryption. Without TLS the traffic is readable.
-- Route names are UTF-8; payloads and option values are raw bytes. Treat all client-provided data as untrusted.
-- `request_timeout` bounds async handler work, but cannot preempt a synchronous foreign callback while it is executing without yielding. A blocking C/Go callback occupies a Tokio worker.
-- `write_timeout` bounds response writer operations. There is no separate general-purpose idle/read timeout or global in-flight byte budget.
-- A slow channel reader can backpressure a broadcast, as described above.
+The binding uses `purego` to load the Rust native library dynamically. It checks that the loaded library reports ABI 4 before resolving the remaining symbols. It does not require CGO.
 
-## Compatibility and versioning
+Start from `cabi.DefaultServerConfig()` rather than a zero-value `ServerConfig`. The default helper queries the native C ABI and therefore loads the native library.
 
-Three versions are independent:
+## Limits and operational notes
 
-| Surface | Current `master` | What changes it |
-|---|---|---|
-| Wire protocol | `MMA_VERSION = 1` | Incompatible frame/opcode semantics |
-| Rust crate | `Cargo.toml` currently says `0.2.0` | Cargo package API and dependency version |
-| Native C ABI | `MMA_ABI_VERSION = 3`; `mma_abi_version()` returns 3 | Exported symbols, structs, callback and lifetime contract |
-| Go module | Root `go.mod`, Go 1.25.5 | Go package API and native binding contract |
+- `max_connections` and `max_in_flight` are startup-created semaphores; the current implementation does not resize them at runtime.
+- `max_batch` and `write_timeout` are captured when the per-connection writer is created; they are not runtime-updatable.
+- `address` and TLS settings determine listener/acceptor construction and require a restart to change.
+- The channel outbound queue is bounded. `send_to_channel` can wait for capacity; `try_send_to_channel` can reject a send. Broadcast with the async method is sequential and can be delayed by a slow receiver.
+- The current user disconnect hook is associated with an explicit channel-disconnect request; transport EOF/connection cleanup removes the channel but does not guarantee the user hook is called in every path.
+- Synchronous Rust/C/Go handlers should not perform blocking I/O or long CPU work on Tokio workers. Use application-owned bounded executors for blocking work.
+- The current C callback model is synchronous and callback-scoped. It does not support retaining the completion token for later completion.
+- TLS currently verifies the server side only; no client certificate authentication is configured by the Rust TLS builder.
+- Logging has the implementation limitations listed in [Logging](#logging). Do not treat runtime log reconfiguration or guaranteed non-blocking flush as supported until those issues are fixed.
 
-The latest published GitHub release is `v0.2.1`, whose native library uses ABI 2. Current `master` uses ABI 3. The ABI 3 migration is breaking and requires rebuilding C/C++ consumers and using the matching Go package and native library. It does not itself change frame bytes, so `MMA_VERSION` remains `1`.
+## Tests and CI
 
-Before publishing the next release, align `Cargo.toml` (and `Cargo.lock`) with the intended release version. Because the ABI change is breaking and the project is pre-1.0, the appropriate next SemVer minor line is `0.3.0` (`v0.3.0` tag), after the release blockers below have been fixed.
+The repository workflow currently runs:
+
+```bash
+cargo fmt --all -- --check
+cargo test --locked --all-targets
+cargo build --locked --release --lib
+cargo build --locked --release --examples
+go test ./go
+go vet ./go
+```
+
+It also compiles both C examples against the native library, checks C++17 header compatibility, runs Go native integration tests on Linux and Windows, and packages native releases for four operating-system/architecture targets.
+
+To run the Go native integration tests against a local release build:
+
+```bash
+cargo build --locked --release --lib
+MMA_NATIVE_DIR="$PWD/target/release" go test -tags native_integration ./go
+```
+
+On Windows PowerShell:
+
+```powershell
+cargo build --locked --release --lib
+$env:MMA_NATIVE_DIR = (Resolve-Path .\target\release).Path
+go test -tags native_integration ./go
+```
+
+## Versioning
+
+The repository tracks several independent versions:
+
+| Version | Current value | Meaning |
+|---|---:|---|
+| Rust package | `0.3.0` | Cargo package version |
+| Native C ABI | `4` | `MMA_ABI_VERSION` / `mma_abi_version()` |
+| Go module | `github.com/Edestuss0/MMA` | Go module containing the `go` subpackage |
+
+The C ABI version is not the Cargo package version. A native library and its C/Go bindings must agree on ABI version. The Go loader rejects a native library whose `mma_abi_version()` does not equal the version required by the binding.
+
+For release history, see [CHANGELOG.md](CHANGELOG.md) and [CHANGELOG.ru.md](CHANGELOG.ru.md).

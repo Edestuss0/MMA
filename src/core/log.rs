@@ -6,7 +6,7 @@ use std::sync::{
 
 use tracing_core::{Metadata, Subscriber, subscriber::Interest};
 
-use tracing_appender::non_blocking::NonBlockingBuilder;
+use tracing_appender::non_blocking::{NonBlockingBuilder, WorkerGuard};
 
 use tracing_subscriber::{
     Layer,
@@ -71,9 +71,13 @@ where
     }
 }
 
+pub struct LoggingRuntime {
+    _worker_guard: WorkerGuard
+}
+
 pub fn init_logging(
     config: &LoggingConfig,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<LoggingRuntime, Box<dyn std::error::Error + Send + Sync>> {
     if config.queue_capacity == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -82,7 +86,7 @@ pub fn init_logging(
         .into());
     }
 
-    let (writer, _worker_guard) = NonBlockingBuilder::default()
+    let (writer, worker_guard) = NonBlockingBuilder::default()
         .buffered_lines_limit(config.queue_capacity as usize)
         .lossy(config.lossy)
         .thread_name("mma-logging")
@@ -103,5 +107,5 @@ pub fn init_logging(
 
     tracing_subscriber::registry().with(fmt_layer).try_init()?;
 
-    Ok(())
+    Ok(LoggingRuntime { _worker_guard: worker_guard })
 }

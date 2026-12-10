@@ -89,10 +89,6 @@ impl Server {
     }
 
     pub async fn run(&mut self, router: Router) -> Result<(), std::io::Error> {
-        tracing::info!(
-            address = %self.config.address,
-            "Server listen on"
-        );
         self.run_until(router, async {
             let _ = tokio::signal::ctrl_c().await;
         })
@@ -105,8 +101,12 @@ impl Server {
         shutdown: F,
     ) -> Result<(), std::io::Error> {
         if init_logging(&self.config.logging_config).is_err() {
-            return Err(io::Error::new(ErrorKind::Other, "Cannot init logger"))
+            return Err(io::Error::new(ErrorKind::Other, "Cannot init logger"));
         };
+        tracing::info!(
+            address = %self.config.address,
+            "Server listen on"
+        );
         let router = Arc::new(router);
         let semaphore = Arc::new(Semaphore::new(self.config.max_in_flight as usize));
         let stop = self.stop.clone();
@@ -168,7 +168,18 @@ impl Server {
             conns.spawn(async move {
                 let stream: Box<dyn AsyncConnection> = match (tls_acceptor, tls_handshake_timeout) {
                     (Some(ta), Some(tht)) => {
-                        match tokio::time::timeout(tht, ta.accept(socket)).await {
+                        let handshake = tokio::select! {
+                            biased;
+
+                            _ = kill.cancelled() => return,
+                            _ = stop.cancelled() => return,
+
+                            result = tokio::time::timeout(
+                                tht,
+                                ta.accept(socket),
+                            ) => result,
+                        };
+                        match handshake {
                             Ok(Ok(ts)) => Box::new(ts),
                             Ok(Err(e)) => {
                                 tracing::warn!(

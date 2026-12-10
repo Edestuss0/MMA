@@ -1,66 +1,67 @@
-# Changelog
+# История изменений
 
 [English](CHANGELOG.md) · **Русский**
 
-Здесь фиксируются значимые изменения MMA. Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/). Версии следуют [Semantic Versioning](https://semver.org/lang/ru/); до `1.0.0` breaking API change повышает minor-версию.
+Здесь фиксируются значимые изменения MMA. Структура документа основана на [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Версии следуют [Semantic Versioning](https://semver.org/); до `1.0.0` breaking changes публичного API отражаются в minor-версии.
 
-Метки совместимости:
+В проекте есть несколько независимых поверхностей совместимости:
 
-| Метка | Поверхность | Значение |
-|---|---|---|
-| **Wire** | `MMA_VERSION` и семантика frame | Байты и семантика, общие для участников соединения |
-| **Rust** | публичный API Rust crate | Публичные Rust-типы и функции |
-| **ABI** | `libMMA` и `include/mma.h` | Native-символы, layout, callbacks и владение памятью |
-| **Go** | `github.com/Edestuss0/MMA/go` | Публичный Go API и контракт Go/native |
-| **CI** | сборка и release workflow | Тесты, native-пакеты и публикация GitHub Release |
+| Поверхность | Значение |
+|---|---|
+| **Rust** | Публичный Rust API crate |
+| **ABI** | Native symbols, layout C-структур, callbacks и правила владения памятью |
+| **Go** | Публичный API `github.com/Edestuss0/MMA/go` и контракт Go/native |
+| **CI** | Сборка, тесты и публикация native-артефактов |
 
-## [0.2.1] - [0.3.0]
+Запись `0.3.0` описывает состояние текущего репозитория и остаётся **Unreleased**, пока не создан release tag.
+
+## [0.3.0] - Unreleased
 
 ### Добавлено
 
-- **Единый native request descriptor.** Добавлены `MMA_OptionInfo`, единый `MMA_RequestInfo` и `MMA_ResponseInfo`. Route-, channel- и lifecycle-callback используют одно представление запроса; отдельного legacy request-объекта и типа `Fast` больше нет. *ABI*
-- **Запрос версии ABI во время выполнения.** Добавлены `MMA_ABI_VERSION` и `mma_abi_version()`. Текущая ABI сообщает версию `3`; Go loader проверяет её до связывания остальных native-символов. *ABI / Go*
-- **Callback-scoped completion route.** Добавлен opaque `MMA_CompletionToken` и `mma_request_complete(token, response)`. Route callback синхронно передаёт ответ до возврата. *ABI*
-- **Единый Go `RequestInfo`.** Go-пакет предоставляет один тип запроса с `Route`, `Payload []byte` и `Options`; `Clone()` создаёт собственные данные для использования после callback. *Go*
-- **Оптимизации Go ResponseBuilder.** Добавлены переиспользуемое callback-хранилище, inline-хранилище payload и option descriptors, переиспользуемый overflow и проверка identity pointer для ECHO payload. *Go / производительность*
-- **Асинхронные Go channel helpers.** Добавлены async-регистрации channel/lifecycle handlers, которые клонируют данные запроса перед запуском callback в goroutine. *Go*
-- **Набор тестов протокола.** Добавлены отдельные тесты кодирования/декодирования Framer в `tests/protocol/`; `rand` добавлен как dev-dependency для тестов. *Rust / tests*
+- **Конфигурация native logging.** В конфигурацию native-сервера добавлена `MMA_LoggingConfig`; соответствующие настройки доступны через Rust и Go config types: флаг включения, уровень, отображение target, ANSI-форматирование, ёмкость очереди и поведение при её переполнении. *Rust / ABI / Go*
+- **Проверка версии C ABI.** Публичный заголовок определяет `MMA_ABI_VERSION 4`, а native library экспортирует `mma_abi_version()`. Go loader проверяет версию ABI до привязки остальных native symbols. *ABI / Go*
+- **Загрузчик native-библиотеки для Go.** Добавлена загрузка через `purego`, выбор локальной библиотеки через `MMA_NATIVE_DIR`, выбор версии через `MMA_NATIVE_VERSION`, принудительное обновление через `MMA_NATIVE_REFRESH`, версионированный cache и проверка SHA-256 скачанных release-артефактов. *Go*
+- **Единая Go-модель запроса.** Добавлен `RequestInfo` с route, payload и options, а также `Clone()` для получения данных, которыми владеет приложение. Добавлен переиспользуемый API `ResponseBuilder` с inline payload и option descriptors. *Go*
+- **Асинхронные Go helpers для channel/lifecycle.** Добавлены обёртки регистрации асинхронных обработчиков channel-сообщений и hooks подключения/отключения. Обёртки клонируют callback-scoped данные запроса и создают отдельную Go goroutine для каждого callback. *Go*
+- **Native integration coverage.** Добавлены Go native integration tests, линковка C-примеров, проверка заголовка через C++17 и multi-platform release packaging с checksum-файлами. *CI*
 
 ### Изменено
 
-- **C ABI 2 → ABI 3 — breaking change.** Удалены retained-request API `MMA_Request`, `mma_request_retain/release`, getters, opaque `MMA_Response`, функции создания/изменения response и completion после возврата callback. Вместо них используются borrowed request/response descriptors и callback-scoped completion token. *ABI*
-- **Единое семейство callbacks вместо разделённого API.** Удалены старые Fast/V2 exports и legacy callback registration paths. Теперь есть один `MMA_RouteCallback`, один `MMA_ChannelCallback` и один request descriptor. *ABI*
-- **Контракт borrowed memory.** Поля request descriptor и все достижимые из него указатели действительны только до возврата callback. `MMA_CompletionToken` действителен только в route callback и потоке, который его получил. Его нельзя удерживать или использовать асинхронно. *ABI / Go*
-- **Синхронное завершение route.** Route callback обязан ровно один раз вызвать `mma_request_complete()` до возврата. Долгую работу нельзя продолжить, сохранив token. Channel/lifecycle callbacks остаются уведомлениями и не возвращают route-response. *ABI / поведение*
-- **Владение response и сокращение копирований.** Буферы ответа копируются во время completion, кроме случая, когда указатель и длина payload полностью совпадают с исходным payload запроса; тогда Rust разделяет исходную аллокацию `Bytes`. *ABI / производительность*
-- **Модель callback в Go.** Синхронные route/channel callbacks выполняются непосредственно на worker-потоках Tokio и должны быть короткими и неблокирующими. Для сохранения данных нужно вызвать `RequestInfo.Clone()`. Async channel/lifecycle helpers сначала клонируют запрос, затем создают goroutine на каждый callback; это не bounded worker pool. *Go / поведение*
-- **Go native loader.** Теперь требуется ABI 3; loader сначала разрешает `mma_abi_version` и отклоняет несовместимые библиотеки до связывания остальных символов. Loader умеет скачивать/кешировать versioned native release и проверяет SHA-256; `MMA_NATIVE_DIR` выбирает локальную библиотеку. *Go*
-- **Конфигурация.** Добавлены `write_timeout` и `socket_backoff`; validation отклоняет нулевые timeout и socket backoff больше одной секунды. `FramerConfig` отклоняет нулевой `max_message_length`. *Rust / C ABI / Go*
-- **Rust defaults.** `Config::default().max_connections` изменён с `128_000` на `1_024`. Defaults C ABI остаются независимыми: `max_connections=128_000`, `max_batch=16`, `max_in_flight=1_024`. *Rust / ABI*
-- **Ограничения динамического изменения конфигурации.** Во время работы теперь запрещено менять bind address, connection/in-flight limits, batch size, drain/shutdown/write timeouts, socket backoff и TLS. Framing config и request timeout по-прежнему можно менять динамически. *Rust / ABI / Go*
-- **Регистрация каналов.** Channel ID `0` зарезервирован для broadcast и не может регистрироваться как ID соединения. Повторная регистрация ID отклоняется, а не перезаписывает существующий sender. *Rust / поведение*
-- **Поиск route.** Ключи router теперь хранятся как `Bytes`, а не как выделяемые `String`. *Rust / производительность*
-- **Структура network-кода.** Логика per-connection state/lifecycle вынесена в `network/context.rs`, обработка состояний запросов — в `network/handling.rs`, writer/status helpers — в `network/utils.rs`. *Rust / внутреннее изменение*
-- **Кодирование Framer.** Encoder резервирует предполагаемую ёмкость буфера, увеличивает область заголовка перед записью полей и использует кешированную конфигурацию; тесты encode/decode расширены. *Rust / производительность и тесты*
-- **CI/release workflow.** Добавлены Go tests и vet, native Go integration tests на Linux/Windows, проверка C++-совместимости заголовка и сборка native-пакетов для четырёх платформ с SHA-256. *CI*
+- **Контракт C callbacks.** Текущий ABI использует callback-scoped descriptors `MMA_RequestInfo` и `MMA_ResponseInfo`. Route callbacks получают opaque `MMA_CompletionToken` и обязаны ровно один раз вызвать `mma_request_complete()` до возврата. Указатели запроса и token нельзя сохранять после callback. *ABI*
+- **Требования к выполнению callbacks.** C callbacks и синхронные Go handlers выполняются на Tokio runtime workers. Они должны быть короткими и неблокирующими: блокирующий foreign code занимает runtime worker. *ABI / Go*
+- **Доставка channel-сообщений.** Для активных channel-соединений используются ограниченные очереди на каждое соединение. ID `0` зарезервирован для broadcast; ненулевые ID адресуют одно соединение. Асинхронный Rust broadcast выполняется последовательно и может задерживаться медленным получателем; неблокирующий handle path может сообщать о частичной ошибке рассылки. *Rust / ABI / Go*
+- **Контракт динамической конфигурации.** `ServerHandle::change_config` и `ServerHandle.ChangeConfig` отклоняют изменения ресурсов и лимитов, создаваемых при старте. Текущая runtime-реализация применяет `frame_config` и `request_timeout`; адрес listener, semaphores, параметры writer и TLS требуют перезапуска. Настройки логирования пока не связаны с runtime watcher. *Rust / ABI / Go*
+- **Различающиеся defaults.** Rust `Config::default()` использует `max_batch = 255` и `max_connections = 1_024`. C ABI defaults (они же используются Go `DefaultServerConfig()`) задают `max_batch = 16` и `max_connections = 128_000`; в обоих случаях `max_in_flight = 1_024`. *Rust / ABI / Go*
+- **Доступ Framer к конфигурации.** Per-connection Framer использует атомарно публикуемый неизменяемый снимок конфигурации и локальный cache, а Tokio `watch` распространяет обновления на активные соединения. *Rust / производительность*
+- **Модель владения callback-данными Go.** Данные запроса в синхронном callback являются borrowed и действительны только до его возврата. Перед сохранением или передачей в асинхронную работу приложение должно вызвать `RequestInfo.Clone()`. Async channel/lifecycle helpers выполняют клонирование до dispatch. *Go*
+- **Цели native release.** Release workflow собирает артефакты для Windows x86-64, Linux x86-64, macOS x86-64 и macOS arm64. *CI*
 
 ### Исправлено
 
-- Переходы состояния одного соединения обрабатываются отдельным connection context и сериализуются, что не позволяет двум конкурентным запросам одновременно принять решение из состояния Fresh. *Rust / поведение*
-- Регистрация канала откатывается, если настройка channel-connect или его hook завершается ошибкой/panic. *Rust / поведение*
-- Channel queues снимаются с регистрации при закрытии соединения; дублирующиеся channel IDs больше не перезаписывают существующий канал. *Rust / поведение*
-- Response writer использует заданный `write_timeout`; ошибки accept используют заданный socket backoff. *Rust / поведение*
-- Panic route/channel handlers локализуются обработкой запросов и, где применимо, преобразуются в поведение InternalError. *Rust / поведение*
+- Имена route и channel handlers проверяются на дубликаты между обеими коллекциями при создании router.
+- При повторном использовании Go response builder borrowed route очищается до возврата builder в pool.
+- Go native config conversion передаёт descriptor конфигурации логирования.
+- Native server проверяет конфигурацию до запуска и применяет настроенный writer timeout и backoff после ошибки accept.
+- ID channel-соединений выделяются без перехода через зарезервированный нулевой ID.
 
-### Миграция
+### Известные ограничения
 
-- Пересоберите все C/C++ приложения с ABI 3 `include/mma.h` и связывайте их с соответствующей native library. Не смешивайте ABI 2 header/library с ABI 3 bindings.
-- Замените `MMA_Request *` и `mma_request_get_info`/`retain`/`release` на callback-scoped `const MMA_RequestInfo *`.
-- Замените создание `MMA_Response *` (`mma_response_new`, setters, destroy) на stack-owned `MMA_ResponseInfo`, передаваемый в `mma_request_complete`.
-- Убедитесь, что каждый route callback вызывает `mma_request_complete` до возврата. Не сохраняйте и не передавайте `MMA_CompletionToken` в другой поток.
-- В Go используйте `RequestInfo`; вызывайте `Clone()` перед сохранением данных или передачей в goroutine. Не используйте ABI 2 native binaries с текущим Go-пакетом.
-- Оставляйте `MMA_VERSION` равной `1`, если меняется только native ABI: это версия wire-протокола, а не FFI-контракта.
+- `Server::run_until` сейчас вызывает глобальную инициализацию логгера, но не сохраняет возвращённый `LoggingRuntime`. Поэтому содержащийся в нём `WorkerGuard` уничтожается сразу после вызова. Также нет runtime watcher, связанного с `watch::Receiver<Config>`. До исправления не полагайся на корректный жизненный цикл non-blocking writer или runtime-изменение уровня логирования в production.
+- `tracing` устанавливает process-global Subscriber. Повторная инициализация или запуск нескольких серверов в одном процессе может привести к ошибке; владение Subscriber следует перенести на уровень инициализации приложения/процесса.
+- `change_config` распространяет последнее значение `Config` через `watch`; это не барьер для опустошения старых ответов и не механизм согласования переключения конфигурации на клиенте.
+- Пользовательский channel-disconnect hook связан с явным запросом отключения. При транспортном EOF channel удаляется, но текущая реализация не гарантирует вызов пользовательского hook для каждого транспортного сбоя.
+- `send_to_channel(0, ...)` выполняет последовательный асинхронный broadcast. Заполненная очередь одного получателя может задержать отправку следующим.
 
+### Заметки по миграции
+
+- Пересобери C и C++ приложения с `include/mma.h` из ABI 4. Не смешивай заголовок ABI 4 с native library другой версии.
+- Перед использованием native symbols сравни `mma_abi_version()` и `MMA_ABI_VERSION`. Go loader делает эту проверку автоматически.
+- Используй `MMA_RequestInfo` в route, channel и lifecycle callbacks. Данные запроса являются borrowed и ограничены временем callback.
+- Route callback должен ровно один раз вызвать `mma_request_complete()` до возврата. Не сохраняй `MMA_CompletionToken` и не передавай его другому потоку.
+- Вызывай `RequestInfo.Clone()` перед сохранением Go request data или передачей в goroutine.
+- Начинай с `DefaultServerConfig()` в Go и `mma_server_config_default()` в C. Rust defaults и C/Go defaults намеренно различаются.
+- Считай параметры, обозначенные как startup-only, неизменяемыми после создания сервера. Через `ServerHandle` меняй только те поля, для которых прямо заявлена runtime-поддержка.
 
 ## [0.2.1] - 2026-11-14
 
@@ -78,7 +79,7 @@
 - **Модель выполнения C-callback.** Callback вызывается синхронно из Tokio runtime task; он не переносится в `spawn_blocking`. Блокирующий C-callback занимает worker Tokio и не может быть принудительно прерван через `request_timeout`. Для блокирующего I/O и CPU-задач приложение должно удержать запрос и передать работу в собственный ограниченный executor. *ABI / поведение*
 - **Channel-callback-и являются уведомлениями.** Они не формируют route-response. `mma_request_complete` для channel/lifecycle запроса возвращает `MMA_INVALID_ARGUMENT`; владение response остаётся у вызывающей стороны. *ABI*
 - **Владение запросом и response.** Каждый успешный `retain` должен иметь ровно один `release`. Указатели из request info и option API заимствованы и действительны только пока существует ссылка на запрос. Для корректного route-запроса completion забирает response при `MMA_OK`, `MMA_REQUEST_ALREADY_COMPLETED` и `MMA_REQUEST_CANCELLED`; при `MMA_INVALID_ARGUMENT` response остаётся у вызывающей стороны. *ABI*
-- **Options.** Повторяющиеся ключи теперь разрешены encoder и decoder. Пустые key/value, усечённые записи, несовпадение числа options и лишние байты по-прежнему считаются ошибкой. Если приложению нужна уникальность ключей, оно должно проверять её самостоятельно. *Wire (проверка decoder)*
+- **Options.** Повторяющиеся ключи теперь разрешены encoder и decoder. Пустые key/value, усечённые записи, несовпадение числа options и лишние байты по-прежнему считаются ошибкой. Если приложению нужна уникальность ключей, оно должно проверять её самостоятельно. *Rust*
 - **Framer encoder.** Теперь резервирует оценённую ёмкость кадра и явно увеличивает логическую длину буфера до размера header перед записью его полей. Framer также начинает работу с кешированной копией текущей конфигурации. *Внутренние изменения / производительность и корректность*
 - **Workflow.** CI компилирует C-примеры на Linux и Windows/MSVC, а также проверяет C++-совместимость заголовка, используя opaque pointers вместо попытки создавать объекты непрозрачных типов. Пакеты native release по-прежнему собираются для Windows x86-64, Linux x86-64, macOS x86-64 и macOS arm64. *Только CI/release*
 
@@ -114,7 +115,7 @@
   - Новый публичный `core::server::ChannelHub` (`register`, `disconnect`, `send`, `try_send`).
 - **C ABI (поведение, сигнатуры не менялись).** `mma_server_handle_send_to_channel` теперь использует путь без ожидания. Возвращает `MMA_SERVER_ERROR` для неизвестного `conn_id`, полной очереди (256) или частично принятой рассылки. Код, считавший `MMA_OK` признаком «подписчик существует», нужно пересмотреть.
 - **Лимит запросов на соединение убран.** Семафор на 256 разрешений на соединение стал семафором на одно разрешение, которое упорядочивает решения о состоянии соединения. Единственный предел запросов в полёте — `max_in_flight` на весь сервер, так что одно соединение может занять его целиком.
-- `ChannelConnect` с неверным route: payload `BadRequest` теперь `"Route must match the opcode"` (было `"Route must be doesn't match by opcode"`). *Wire (только текст)*
+- `ChannelConnect` с неверным route: payload `BadRequest` теперь `"Route must match the opcode"` (было `"Route must be doesn't match by opcode"`). *Поведение Rust API*
 - `examples/main_server.rs` делает `await` у `send_to_channel`.
 
 ### Исправлено
@@ -134,7 +135,7 @@
 - **Хуки жизненного цикла соединения** — пользовательский код при открытии канала и при его закрытии клиентом. *Rust, ABI*
   - Rust: `Router::register_on_channel_connect_handler(f)` и `Router::register_on_channel_disconnect_handler(f)`, где `f: Fn(Request, u32) -> impl Future<Output = ()>`. Повторный вызов заменяет хук. Методы вызова `Router::on_channel_connect` / `on_channel_disconnect` публичные.
   - C: `mma_server_register_on_channel_connect_handler` и `mma_server_register_on_channel_disconnect_handler` (сигнатура как у `mma_server_register_channel_handler`, без route). Добавлены в `mma.h` и экспортируются `libMMA`; эти две функции — единственные добавления ABI.
-- **Зарезервированные routes** `CHANNEL_CONNECT` и `CHANNEL_DISCONNECT`. `router::ReservedRoutes` стал `pub`, получил вариант `CHANNEL_DISCONNECT` и реализует `Display`. *Rust, Wire*
+- **Зарезервированные routes** `CHANNEL_CONNECT` и `CHANNEL_DISCONNECT`. `router::ReservedRoutes` стал `pub`, получил вариант `CHANNEL_DISCONNECT` и реализует `Display`. *Rust API*
 - `Request` реализует `Clone`. *Rust*
 - `examples/main_server.rs` показывает оба hook-а (они рассылают `Connect: …` / `Disconnect: …` сообщения всем каналам).
 - `mma_gui_client.py`: тестовый клиент на Tkinter, только стандартная библиотека Python. Принимает полную раскладку (`FramerConfig`), отправляет все три opcode запроса, декодирует ответы, имеет самотест кодека.
@@ -143,10 +144,9 @@
 
 ### Изменено
 
-- **Wire — семантика запросов (не раскладка кадра):**
-  - Запрос `ChannelConnect` обязан нести route `CHANNEL_CONNECT` (без учёта регистра). Любой другой route даёт `BadRequest` с payload `"Route must be doesn't match by opcode"`, соединение остаётся `Fresh`. Клиенты, отправлявшие произвольный route, должны обновиться.
-  - `ChannelMessage` с route `CHANNEL_DISCONNECT` в состоянии `Channel` запускает disconnect hook и затем закрывает соединение (после завершения in-flight работы). В состоянии `Fresh` возвращается `BadRequest` (`"Channel not connected"`).
-  - `MMA_VERSION` **не** повышена. Изменение семантики зарезервированных routes оставлено внутри wire version `1` и задокументировано в README.
+- **Поведение зарезервированных routes:**
+  - Запрос `ChannelConnect` должен использовать зарезервированный route `CHANNEL_CONNECT` (без учёта регистра). Любой другой route получает `BadRequest` с payload `"Route must match the opcode"`, соединение остаётся в состоянии `Fresh`.
+  - `ChannelMessage` с route `CHANNEL_DISCONNECT` в состоянии `Channel` запускает disconnect hook и затем закрывает соединение после завершения in-flight работы. В состоянии `Fresh` возвращается `BadRequest` (`"Channel not connected"`).
 - **ABI — модель выполнения callbacks (поведение, не сигнатуры):** C-callbacks (routes, channel handlers, hooks) теперь выполняются в blocking pool Tokio, а не на async worker threads. Одновременно работает не более `min(max_in_flight, 128)`; остальные ждут слот, ожидание входит в `request_timeout`. Callback, переживший `request_timeout`, продолжает держать слот, а `mma_server_stop` ждёт работающие callbacks, поэтому остановка может превысить `shutdown_grace`. Callbacks, рассчитывавшие на конкретный поток или прежнюю параллельность, нужно перепроверить. *ABI*
 - **ABI — аргументы callbacks:** `MMA_Request` для channel callbacks и hooks строится из самого запроса (с его реальным route); для обычных routes содержимое не меняется. Значение, отличное от `MMA_OK`, из channel callback или hook пишется в stderr; клиенту оно не отправляется. *ABI*
 - **ABI — проверки аргументов:** `valid_slice` теперь отклоняет длины больше `isize::MAX`; ошибка инициализации router печатается в stderr до возврата `MMA_SERVER_ERROR` из `mma_server_start`. *ABI*
