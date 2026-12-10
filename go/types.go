@@ -141,12 +141,12 @@ type BigBytesConfig struct {
 }
 
 type LoggingConfig struct {
-	queueCapacity uint16
-	enabled       bool
-	level         LogLevel
-	showTarget    bool
-	ansi          bool
-	lossy         bool
+	QueueCapacity uint16
+	Enabled       bool
+	Level         LogLevel
+	ShowTarget    bool
+	Ansi          bool
+	Lossy         bool
 }
 
 type FramerConfig struct {
@@ -177,7 +177,7 @@ type ServerConfig struct {
 	MaxBatch       uint32
 	MaxInFlight    uint32
 	MaxConnections uint32
-	loggingConfig  LoggingConfig
+	LoggingConfig  LoggingConfig
 	Port           uint16
 }
 

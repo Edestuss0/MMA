@@ -44,6 +44,14 @@ func serverConfigFromNative(native nativeServerConfig) ServerConfig {
 		RequestTimeout: time.Duration(native.requestTimeoutMS) * time.Millisecond,
 		WriteTimeout:   time.Duration(native.writeTimeoutMS) * time.Millisecond,
 		SocketBackoff:  time.Duration(native.socketBackoffUS) * time.Microsecond,
+		LoggingConfig:  LoggingConfig{
+			QueueCapacity: native.loggingConfig.queueCapacity,
+			Enabled:       native.loggingConfig.enabled != 0,
+			Level:         LogLevel(native.loggingConfig.level),
+			ShowTarget:    native.loggingConfig.showTarget != 0,
+			Ansi:          native.loggingConfig.ansi != 0,
+			Lossy:         native.loggingConfig.lossy != 0,
+		},
 	}
 }
 
@@ -114,6 +122,14 @@ func buildNativeConfig(
 		writeTimeoutMS:   uint64(config.WriteTimeout / time.Millisecond),
 		socketBackoffUS:  uint64(config.SocketBackoff / time.Microsecond),
 		tlsConfig:        nil,
+		loggingConfig:   	nativeLoggingConfig{
+			queueCapacity: config.LoggingConfig.QueueCapacity,
+			enabled:       boolToUint8(config.LoggingConfig.Enabled),
+			level:         uint8(config.LoggingConfig.Level),
+			showTarget:    boolToUint8(config.LoggingConfig.ShowTarget),
+			ansi:          boolToUint8(config.LoggingConfig.Ansi),
+			lossy:         boolToUint8(config.LoggingConfig.Lossy),
+		},
 	}
 
 	if tls == nil {

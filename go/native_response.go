@@ -3,6 +3,7 @@ package cabi
 import (
 	"fmt"
 	"log"
+	"math"
 	"runtime"
 	"strings"
 	"unsafe"
@@ -22,15 +23,17 @@ type ResponseBuilder struct {
 	route          					string
 	nativeOverflow          []nativeOptionInfo
 	nativeRequestPayload    unsafe.Pointer
-	nativeRequestPayloadLen uint32
-
-	inlinePayload [128]byte
+	
 	nativeInline  [8]nativeOptionInfo
 	nativeInfo    nativeResponseInfo
 
+	nativeRequestPayloadLen uint32
+	
 	optionCount uint8
 	opcode      ResponseOpcode
 	flags       uint8
+
+	inlinePayload [128]byte
 }
 
 func (b *ResponseBuilder) active() bool {
@@ -67,6 +70,7 @@ func (b *ResponseBuilder) resetForReuse() {
 	b.nativeRequestPayloadLen = 0
 	b.nativeInfo = nativeResponseInfo{}
 	b.optionCount = 0
+	b.route = ""
 	b.opcode = StatusOK
 	b.flags = responseFlagActive
 }
@@ -229,6 +233,9 @@ func makeNativeResponseInfo(
 	if !validResponseOpcode(opcode) || len(options) > 255 || inline == nil {
 		return nativeResponseInfo{}, nil, ErrInvalidArgument
 	}
+	if uint64(len(payload)) > math.MaxUint32 {
+    return nativeResponseInfo{}, nil, ErrInvalidArgument
+	}
 
 	var views []nativeOptionInfo
 	if len(options) <= len(inline) {
@@ -284,6 +291,9 @@ func makeNativeResponseInfoFromDescriptors(
 	}
 	if !validResponseOpcode(opcode) || len(options) > 255 || len(route) > 255  {
 		return nativeResponseInfo{}, ErrInvalidArgument
+	}
+	if uint64(len(payload)) > math.MaxUint32 {
+    return nativeResponseInfo{}, ErrInvalidArgument
 	}
 
 	info := nativeResponseInfo{

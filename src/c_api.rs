@@ -11,6 +11,7 @@ use crate::core::server::Server;
 use bytes::{Bytes, BytesMut};
 
 use std::cell::{Cell, UnsafeCell};
+use std::collections::HashSet;
 use std::ffi::{CStr, c_char, c_void};
 use std::mem::MaybeUninit;
 use std::net::{IpAddr, SocketAddr};
@@ -653,6 +654,25 @@ fn invoke_channel(
 // Router construction
 // ============================================================
 
+fn validate_registered_routes(
+    routes: &[RegisteredRoute],
+    channel_handlers: &[RegisteredChannelHandler],
+) -> Result<(), String> {
+    let mut seen = HashSet::with_capacity(routes.len() + channel_handlers.len());
+
+    for route in routes.iter().map(|route| route.route.as_str()).chain(
+        channel_handlers
+            .iter()
+            .map(|handler| handler.route.as_str()),
+    ) {
+        if !seen.insert(route) {
+            return Err(format!("Duplicate route registration: {route:?}"));
+        }
+    }
+
+    Ok(())
+}
+
 fn router_from_registrations(
     routes: &[RegisteredRoute],
     channel_handlers: &[RegisteredChannelHandler],
@@ -661,21 +681,7 @@ fn router_from_registrations(
 ) -> Result<Router, String> {
     let mut router = Router::new();
 
-    for route in routes {
-        if routes.iter().any(|entry| entry.route == route.route)
-            || channel_handlers.iter().any(|e| e.route == route.route)
-        {
-            return Err(String::from("Routes has dublicates"));
-        }
-    }
-
-    for route in channel_handlers {
-        if routes.iter().any(|entry| entry.route == route.route)
-            || channel_handlers.iter().any(|e| e.route == route.route)
-        {
-            return Err(String::from("Channel handlers has dublicates"));
-        }
-    }
+    validate_registered_routes(routes, channel_handlers)?;
 
     for route in routes {
         let callback = route.callback;
@@ -1237,7 +1243,7 @@ mod abi_layout_tests {
         assert_eq!(size_of::<MMA_TLSConfig>(), 24);
         assert_eq!(align_of::<MMA_TLSConfig>(), 8);
 
-        assert_eq!(size_of::<MMA_ServerConfig>(), 88);
+        assert_eq!(size_of::<MMA_ServerConfig>(), 96);
         assert_eq!(align_of::<MMA_ServerConfig>(), 8);
 
         assert_eq!(size_of::<MMA_OptionInfo>(), 24);
@@ -1275,7 +1281,7 @@ mod abi_layout_tests {
         assert_eq!(offset_of!(MMA_ServerConfig, max_batch), 72);
         assert_eq!(offset_of!(MMA_ServerConfig, max_in_flight), 76);
         assert_eq!(offset_of!(MMA_ServerConfig, max_connections), 80);
-        assert_eq!(offset_of!(MMA_ServerConfig, port), 84);
+        assert_eq!(offset_of!(MMA_ServerConfig, port), 92);
 
         assert_eq!(offset_of!(MMA_OptionInfo, key), 0);
         assert_eq!(offset_of!(MMA_OptionInfo, value), 8);
