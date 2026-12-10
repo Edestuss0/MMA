@@ -3,6 +3,7 @@ use crate::core::channel_hub::ChannelHub;
 use crate::core::commands::Response;
 use crate::core::commands::SocketStatus;
 use crate::core::handle::ServerHandle;
+use crate::core::log::init_logging;
 use crate::core::router::Router;
 use crate::core::tls;
 use crate::network::network::AsyncConnection;
@@ -103,6 +104,9 @@ impl Server {
         router: Router,
         shutdown: F,
     ) -> Result<(), std::io::Error> {
+        if init_logging(&self.config.logging_config).is_err() {
+            return Err(io::Error::new(ErrorKind::Other, "Cannot init logger"))
+        };
         let router = Arc::new(router);
         let semaphore = Arc::new(Semaphore::new(self.config.max_in_flight as usize));
         let stop = self.stop.clone();
