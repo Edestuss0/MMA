@@ -13,6 +13,12 @@ The repository has several independent compatibility surfaces:
 | **Go** | `github.com/Edestuss0/MMA/go` public API and Go/native contract |
 | **CI** | Build, tests and native release packaging |
 
+## [0.4.0] - [0.4.1]
+
+### Added
+
+- **Chanel Logics.** `ChannelHub::send()` and `ChannelHub::try_send()` now accepts only `Response` that opcode equals `ResponseOpcode::ChannelMessage` 
+
 ## [0.3.0] - [0.4.0]
 
 ### Added
@@ -158,3 +164,4 @@ Tag `v0.1.3` (commit `95a5abb`). Changes since commit `432905c` ("added README")
 [0.2.1]: https://github.com/Edestuss0/MMA/compare/v0.1.4...v0.2.1
 [0.1.4]: https://github.com/Edestuss0/MMA/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/Edestuss0/MMA/compare/432905c...v0.1.3
+[0.4.1]: https://github.com/Edestuss0/MMA/compare/v0.4.0...v0.4.1

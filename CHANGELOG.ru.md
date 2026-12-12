@@ -14,6 +14,12 @@
 | **CI** | Сборка, тесты и публикация native-артефактов |
 
 
+## [0.4.0] - [0.4.1]
+
+### Добавлено
+
+- **Логика Channel** `ChannelHub::send()` и `ChannelHub::try_send()` отныне принимают лишь `Response`, чей opcode равен `ResponseOpcode::ChannelMessage` 
+
 ## [0.3.0] - [0.4.0]
 
 ### Добавлено
@@ -151,5 +157,6 @@
 [0.2.1]: https://github.com/Edestuss0/MMA/compare/v0.1.4...v0.2.1
 [0.3.0]: https://github.com/Edestuss0/MMA/compare/v0.2.1...v0.3.0
 [0.4.0]: https://github.com/Edestuss0/MMA/compare/v0.3.0...v0.4.0
+[0.4.1]: https://github.com/Edestuss0/MMA/compare/v0.4.0...v0.4.1
 [0.1.4]: https://github.com/Edestuss0/MMA/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/Edestuss0/MMA/compare/432905c...v0.1.3

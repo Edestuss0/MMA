@@ -5,7 +5,7 @@ use std::{
 
 use tokio::sync::mpsc;
 
-use crate::core::commands::Response;
+use crate::core::commands::{Response, ResponseOpcode};
 
 #[derive(Debug, Default)]
 pub struct ChannelHub {
@@ -40,6 +40,7 @@ impl ChannelHub {
     }
 
     pub async fn send(&self, id: u32, item: Response) -> Result<(), String> {
+        validate_response(&item)?;
         if id == 0 {
             let channels = {
                 let guard = self
@@ -78,6 +79,7 @@ impl ChannelHub {
     }
 
     pub fn try_send(&self, id: u32, item: Response) -> Result<(), String> {
+        validate_response(&item)?;
         if id == 0 {
             let senders = {
                 let guard = self
@@ -133,4 +135,11 @@ impl ChannelHub {
 
         Ok(())
     }
+}
+
+fn validate_response(req: &Response) -> Result<(), String> {
+    if req.headers.opcode != ResponseOpcode::ChannelMessage {
+        return Err(String::from("Invalid response opcode"));
+    }
+    Ok(())
 }
